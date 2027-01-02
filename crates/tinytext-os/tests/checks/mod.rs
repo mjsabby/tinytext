@@ -340,11 +340,14 @@ pub fn emoji_are_one_picture_each(draw: &mut Draw<'_>) {
     ];
     for (text, size_px) in all.into_iter().flat_map(|text| [32, 64, 128, 256].map(|size_px| (text, size_px))) {
         let letter = must(draw, FontFace::Emoji, text, size_px, 0.0);
+        // No Windows has flags of countries. It has two letters for them, which are not as high as a picture.
+        let is_letters = cfg!(windows) && text == "🇨🇭";
         // Two next to each other would be twice as wide as they are high.
+        let (widest, lowest) = if is_letters { (2.0, 0.5) } else { (1.7, 0.6) };
         let (w, h, size) = (letter.w as f32, letter.h as f32, f32::from(size_px));
-        assert!(w < h * 1.7 && w < size * 1.6 && h > size * 0.6, "{text:?} at {size_px} is {w} x {h}");
-        // No Windows has flags of countries, and newer families are gray.
-        if !(cfg!(windows) && text == "🇨🇭" || text.starts_with('👨')) {
+        assert!(w < h * widest && w < size * 1.6 && h > size * lowest, "{text:?} at {size_px} is {w} x {h}");
+        // Newer families are gray.
+        if !(is_letters || text.starts_with('👨')) {
             let colors = letter.pixels.chunks(4).filter(|pixel| pixel[..3].iter().max() > pixel[..3].iter().min());
             assert!(colors.count() > letter.w * letter.h / 20, "{text:?} at {size_px} has no colours");
         }
