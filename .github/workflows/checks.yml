@@ -1,0 +1,46 @@
+name: checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt --target wasm32-unknown-unknown --target thumbv7em-none-eabihf --target thumbv6m-none-eabi
+      - run: rustup default stable
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo clippy --no-default-features -- -D warnings
+      - run: cargo clippy --target wasm32-unknown-unknown --features canvas -- -D warnings
+      # These have no standard library, and the second has no atomic pointers either.
+      - run: cargo build --target thumbv7em-none-eabihf
+      - run: cargo build --target thumbv6m-none-eabi
+      - run: cargo build --no-default-features --target thumbv7em-none-eabihf
+      - run: cargo build --no-default-features --target thumbv6m-none-eabi
+      - run: cargo test
+      - run: cargo test --no-default-features
+      - run: cargo build --release --target wasm32-unknown-unknown --bench speed
+        env:
+          RUSTFLAGS: -C strip=symbols
+      - run: node crates/tinytext-layout/benches/wasm.mjs
+      - run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - run: cargo doc --no-deps --no-default-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  # The version that Cargo.toml promises.
+  oldest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - run: cargo +1.100.1 check --all-features

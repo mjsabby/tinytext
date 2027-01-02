@@ -1,0 +1,46 @@
+[package]
+name = "tinytext-layout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Tiny text layout and editing for anything that can measure and draw text, like a browser canvas. For English and emoji."
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["text", "layout", "editor", "canvas", "wasm"]
+categories = ["text-processing", "gui", "wasm", "no-std", "no-std::no-alloc"]
+
+[features]
+default = ["alloc"]
+# Keeps layouts, labels and editable text in memory. Without it the crate needs no allocator at all.
+alloc = []
+# Measures text with a browser canvas. It does nothing on other targets.
+canvas = ["dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:web-sys"]
+
+[dependencies]
+unicode-segmentation = "1.12"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = { version = "0.3", optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
+wasm-bindgen-futures = { version = "0.4", optional = true }
+web-sys = { version = "0.3", optional = true, features = [
+    "CanvasRenderingContext2d", "Document", "Element", "FontFace", "FontFaceDescriptors", "FontFaceSet", "HtmlCanvasElement", "TextMetrics",
+    "Window",
+] }
+
+[[example]]
+name = "terminal"
+required-features = ["alloc"]
+
+[[test]]
+name = "allocations"
+required-features = ["alloc"]
+
+[[bench]]
+name = "speed"
+harness = false
+required-features = ["alloc"]
+
+[lints]
+workspace = true
