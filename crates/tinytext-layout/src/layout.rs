@@ -601,6 +601,11 @@ impl<'a, M: Measure + ?Sized> Text<'a, M> {
         Self { text, style, runs: &[], measure }
     }
 
+    /// What a piece of the text looks like when it has been laid out.
+    pub fn style_of(&self, piece: &Piece) -> &'a M::Style {
+        piece.run.and_then(|run| self.runs.get(run)).map_or(self.style, |run| &run.style)
+    }
+
     /// Lays the text out. Lines only end where the text says so if there is no `width`.
     ///
     /// A word that is longer than a line is broken between two letters.
@@ -1190,6 +1195,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn closures_measure_as_well_as_a_type_does() {
+        let measure = crate::MeasureWith::new(
+            |text: &str, style: &Look| Typewriter.width(text, style),
+            |style: &Look| Typewriter.extent(style),
+        );
+        let large = Look { wide: 2.0, high: 14.0 };
+        let runs = [Run::new(4..13, large)];
+        let text = Text { runs: &runs, ..Text::new("one ex\u{ad}ample more", &PLAIN, &measure) };
+        let layout = text.lay_out(Some(10.0), Align::End);
+        let typed = Text { runs: &runs, ..Text::new(text.text, &PLAIN, &Typewriter) };
+        assert_eq!(layout, typed.lay_out(Some(10.0), Align::End));
+
+        // A hyphen looks like the word that it is in.
+        let looks: Vec<_> = layout.pieces.iter().map(|piece| (piece.text(text.text), *text.style_of(piece))).collect();
+        assert_eq!(
+            looks,
+            [("one ", PLAIN), ("ex\u{ad}", large), ("-", large), ("ample", large), (" ", PLAIN), ("more", PLAIN)]
+        );
     }
 
     #[test]

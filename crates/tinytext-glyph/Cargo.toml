@@ -10,13 +10,6 @@ readme = "README.md"
 keywords = ["text", "glyph", "atlas", "emoji", "webgpu"]
 categories = ["text-processing", "gui", "rendering", "wasm", "no-std::no-alloc"]
 
-[features]
-# Measures text for tinytext-layout, and draws what it has laid out. Without it this crate needs no other.
-layout = ["dep:tinytext-layout"]
-
-[dependencies]
-tinytext-layout = { version = "0.1.0", path = "../tinytext-layout", default-features = false, optional = true }
-
 [dev-dependencies]
 tinytext-layout = { version = "0.1.0", path = "../tinytext-layout" }
 unicode-segmentation = "1.12"

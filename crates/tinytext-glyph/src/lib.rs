@@ -10,8 +10,7 @@
 //!
 //! It knows nothing of font files, GPUs, browsers or operating systems. It needs no other crate, no standard library and no allocator.
 //!
-//! Lines are not broken here. With the feature `layout`, `Fonts` measures text for `tinytext-layout`, which does that, and `Painter::pieces` draws
-//! what it has laid out.
+//! Lines are not broken here. Something like `tinytext-layout` does that, given a closure that calls [`Style::width`].
 //!
 //! ```
 //! use tinytext_glyph::{Atlas, AtlasKind, AtlasSlot, Font, FontFace, GlyphBackend, GlyphQuad, RasterMetrics, Style};
@@ -34,7 +33,7 @@
 //!     }
 //! }
 //!
-//! let name = Style { font: Font::InterSemiBold { tnum: false }, size: 14.0, leading: 20.0, color: 0xffff_ffff };
+//! let name = Style { font: Font::InterSemiBold { tnum: false }, size: 14.0, color: 0xffff_ffff };
 //! let change = Style { font: Font::InterRegular { tnum: true }, color: 0xff50_c878, ..name };
 //!
 //! // Two cells, and the second one ends at 200.
@@ -55,19 +54,15 @@
 mod atlas;
 #[rustfmt::skip]
 mod generated_tables;
-#[cfg(feature = "layout")]
-mod layout;
 mod quad;
 mod router;
 mod tables;
 
 /// What the README says compiles.
-#[cfg(all(doctest, feature = "layout"))]
+#[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct Readme;
 
 pub use atlas::{Atlas, AtlasKind, AtlasSlot, BORDER, GlyphBackend, RasterMetrics};
-#[cfg(feature = "layout")]
-pub use layout::Fonts;
 pub use quad::{Drawn, GlyphQuad, IS_COLOR, Painter};
 pub use router::{Cluster, Clusters, Font, FontFace, Style, UNITS_PER_EM, clusters};

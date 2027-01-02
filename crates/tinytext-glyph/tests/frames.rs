@@ -6,7 +6,7 @@ use tinytext_glyph::{
     RasterMetrics, Style,
 };
 
-const INTER: Style = Style { font: Font::InterRegular { tnum: false }, size: 16.0, leading: 24.0, color: 0xff00_00ff };
+const INTER: Style = Style { font: Font::InterRegular { tnum: false }, size: 16.0, color: 0xff00_00ff };
 const COLUMNS: Style = Style { font: Font::InterRegular { tnum: true }, ..INTER };
 
 /// Draws every letter as a box with a colour of its own.
@@ -163,25 +163,32 @@ fn letters_are_where_they_were_measured() {
     assert_eq!(ends[0], ends[1]);
 }
 
-#[cfg(feature = "layout")]
 #[test]
 fn a_layout_is_drawn_piece_by_piece() {
     use core::ops::ControlFlow;
-    use tinytext_glyph::Fonts;
-    use tinytext_layout::{Align, Run, Text};
+    use tinytext_layout::{Align, Extent, MeasureWith, Piece, Run, Text};
 
     let (mut atlas, mut mock) = (Atlas::<256>::new(512), Mock::new(512));
     let green = Style { color: 0xff00_ff00, ..COLUMNS };
     let runs = [Run { before: 4.0, ..Run::new(5..11, green) }];
-    let text = Text { runs: &runs, ..Text::new("AAPL +1.46% rises 🚀 well\u{ad}known", &INTER, &Fonts) };
+    let measure = MeasureWith::new(
+        |text: &str, style: &Style| style.width(text),
+        |style: &Style| Extent::of_font(style.ascent(), style.descent(), 24.0),
+    );
+    let text = Text { runs: &runs, ..Text::new("AAPL +1.46% rises 🚀 well\u{ad}known", &INTER, &measure) };
+    let draw = |painter: &mut Painter<'_, 256>, piece: &Piece| {
+        painter.text(piece.text(text.text), text.style_of(piece), 7.0 + piece.x, 9.0 + piece.baseline);
+    };
     // The second line has room for `well-`, and not for more.
     let room = Some(INTER.width("rises 🚀 well-") + 14.0);
     let layout = text.lay_out(room, Align::Start);
     assert!(layout.lines.len() > 1 && layout.pieces.iter().any(|piece| piece.is_hyphen));
-    let (_, kept) = frame(&mut atlas, &mut mock, |painter| painter.pieces(&text, &layout.pieces, 7.0, 9.0));
+    let (_, kept) = frame(&mut atlas, &mut mock, |painter| {
+        layout.pieces.iter().for_each(|piece| draw(painter, piece));
+    });
     let (_, streamed) = frame(&mut atlas, &mut mock, |painter| {
         let _ = text.lay_out_with(room, Align::Start, |_, pieces| {
-            painter.pieces(&text, pieces, 7.0, 9.0);
+            pieces.for_each(|piece| draw(painter, &piece));
             ControlFlow::<()>::Continue(())
         });
     });

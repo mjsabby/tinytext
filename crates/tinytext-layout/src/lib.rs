@@ -1,7 +1,7 @@
 //! Tiny text layout and editing, for anything that can measure and draw text.
 //!
 //! A browser canvas can say how wide a piece of text is, and can draw it. It knows nothing of lines, paragraphs, carets or selections. That
-//! is what this is for: you implement [`Measure`], and get
+//! is what this is for: you implement [`Measure`], or give two closures to [`MeasureWith`], and get
 //!
 //! - [`Text`]: text in one style or several, broken into lines and aligned. It can stream lines through [`Text::lay_out_with`] with no
 //!   allocator at all, or come back as a `Layout` when the default `alloc` feature is enabled.
@@ -78,6 +78,7 @@ use alloc::rc::Rc;
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 use alloc::sync::Arc;
 pub use breaks::breaks;
+use core::marker::PhantomData;
 #[cfg(feature = "alloc")]
 pub use editor::{Editor, Erase, Motion, Pick};
 pub use layout::{Align, Ending, Line, Piece, Pieces, Run, Size, Text, ellipsis_end};
@@ -94,6 +95,53 @@ pub trait Measure {
 
     /// How far a line with text in a style reaches above its baseline and below it.
     fn extent(&self, style: &Self::Style) -> Extent;
+}
+
+/// Measures text with two closures, for when there is no type to implement [`Measure`] for. One says how wide text is, and the other how far a line
+/// reaches above its baseline and below it.
+///
+/// ```
+/// use tinytext_layout::{Extent, MeasureWith, Text};
+///
+/// // A style is whatever the closures take. Here it is how wide a letter is.
+/// let measure = MeasureWith::new(
+///     |text: &str, wide: &f32| text.chars().count() as f32 * wide,
+///     |wide: &f32| Extent { above: wide * 2.0, below: 0.0 },
+/// );
+/// assert_eq!(Text::new("The quick brown fox", &8.0, &measure).longest_word(), 40.0);
+/// ```
+///
+/// Closures have no names, but functions do. That is of use to keep an `Editor` somewhere:
+///
+/// ```
+/// use tinytext_layout::{Extent, MeasureWith};
+///
+/// type Terminal = MeasureWith<(), fn(&str, &()) -> f32, fn(&()) -> Extent>;
+/// let measure: Terminal = MeasureWith::new(|text, _| text.chars().count() as f32, |_| Extent { above: 1.0, below: 0.0 });
+/// ```
+pub struct MeasureWith<S, W, E> {
+    width: W,
+    extent: E,
+    style: PhantomData<fn(&S)>,
+}
+
+impl<S, W: Fn(&str, &S) -> f32, E: Fn(&S) -> Extent> MeasureWith<S, W, E> {
+    /// Takes what [`Measure::width`] and [`Measure::extent`] are to do.
+    pub const fn new(width: W, extent: E) -> Self {
+        Self { width, extent, style: PhantomData }
+    }
+}
+
+impl<S, W: Fn(&str, &S) -> f32, E: Fn(&S) -> Extent> Measure for MeasureWith<S, W, E> {
+    type Style = S;
+
+    fn width(&self, text: &str, style: &S) -> f32 {
+        (self.width)(text, style)
+    }
+
+    fn extent(&self, style: &S) -> Extent {
+        (self.extent)(style)
+    }
 }
 
 macro_rules! measure_through {

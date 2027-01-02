@@ -42,7 +42,9 @@ for piece in &layout.pieces {
 }
 ```
 
-- **Several styles:** give `Text` a list of `Run`s. They can have room around them, as for a badge behind inline code.
+- **Closures:** `MeasureWith::new(|text: &str, style: &Style| …, |style: &Style| …)` measures as well, without a type of your own.
+- **Several styles:** give `Text` a list of `Run`s. They can have room around them, as for a badge behind inline code. `Text::style_of` says which one
+  a piece is in.
 - **Images in a line:** a style can just as well be a picture. Put U+FFFC in the text, give it a `Run`, and answer with the picture's size.
 - **Labels:** `ellipsis` cuts one off where there is no more room for it.
 - **Boxes:** `Text::boxes` says where a part of the text is, for links and backgrounds.

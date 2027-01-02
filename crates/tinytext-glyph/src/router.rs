@@ -73,8 +73,6 @@ pub struct Style {
     pub font: Font,
     /// How large it is.
     pub size: f32,
-    /// How high its lines are. Nothing but a layout asks for this.
-    pub leading: f32,
     /// Its colour, as red, green, blue and alpha from the lowest byte to the highest. Emoji only take the alpha.
     pub color: u32,
 }

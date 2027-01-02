@@ -49,7 +49,7 @@ pub struct Drawn {
 }
 
 impl<const GLYPHS: usize> Atlas<GLYPHS> {
-    /// Puts all text of a frame into quads, from the first on. `scale` is how many pixels there are to each unit of the layout.
+    /// Puts all text of a frame into quads, from the first on. `scale` is how many pixels there are to each unit of a size or a place.
     ///
     /// `draw` says what there is, and has to say the same if it is called a second time. It is if a picture was full: that one is emptied, and the
     /// frame begun anew, as letters from before would be somewhere else by now. This happens once at most. What does not fit then is left out.

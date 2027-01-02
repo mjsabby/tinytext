@@ -26,7 +26,6 @@ jobs:
       - run: cargo build --no-default-features --target thumbv6m-none-eabi
       - run: cargo test
       - run: cargo test --no-default-features
-      - run: cargo test --all-features
       - run: cargo build --release --target wasm32-unknown-unknown --bench speed
         env:
           RUSTFLAGS: -C strip=symbols

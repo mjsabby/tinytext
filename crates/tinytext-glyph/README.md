@@ -11,7 +11,7 @@ nothing of font files, GPUs, browsers or operating systems, and needs no other c
 use tinytext_glyph::{Font, Style};
 
 // Figures for columns are all of one width.
-let price = Style { font: Font::InterRegular { tnum: true }, size: 14.0, leading: 20.0, color: 0xffff_ffff };
+let price = Style { font: Font::InterRegular { tnum: true }, size: 14.0, color: 0xffff_ffff };
 assert_eq!(price.width("1,111.11"), price.width("8,888.88"));
 ```
 
@@ -28,19 +28,28 @@ let drawn = atlas.frame(&mut backend, scale, &mut quads, |painter| {
 
 ### More than a line
 
-Lines are not broken here. [`tinytext-layout`](../tinytext-layout) does that for whatever can say how wide text is, and neither needs the other. The
-feature `layout` has them work together:
+Lines are not broken here. [`tinytext-layout`](../tinytext-layout) does that for whatever can say how wide text is. Neither knows of the other, and two
+closures have them work together:
 
 ```rust
-use tinytext_glyph::{Font, Fonts, Style};
-use tinytext_layout::{Align, Text};
+use tinytext_glyph::{Font, Painter, Style};
+use tinytext_layout::{Align, Extent, MeasureWith, Text};
 
-let style = Style { font: Font::InterRegular { tnum: false }, size: 15.0, leading: 24.0, color: 0xffff_ffff };
-let text = Text::new("To the moon 🚀", &style, &Fonts);
+let measure = MeasureWith::new(
+    |text: &str, style: &Style| style.width(text),
+    |style: &Style| Extent::of_font(style.ascent(), style.descent(), style.size * 1.5),
+);
+let style = Style { font: Font::InterRegular { tnum: false }, size: 15.0, color: 0xffff_ffff };
+let text = Text::new("To the moon 🚀", &style, &measure);
 let layout = text.lay_out(Some(300.0), Align::Start);
-```
 
-In a frame, `painter.pieces(&text, &layout.pieces, x, y)` draws that.
+// In a frame:
+let draw = |painter: &mut Painter<'_, 2048>, x: f32, y: f32| {
+    for piece in &layout.pieces {
+        painter.text(piece.text(text.text), text.style_of(piece), x + piece.x, y + piece.baseline);
+    }
+};
+```
 
 ## What to know
 

@@ -5,8 +5,8 @@ Tiny text layout and editing for anything that can measure and draw text, like a
 This repository is a Cargo workspace:
 
 - [`crates/tinytext-layout`](crates/tinytext-layout): wrapping, lines, carets and selection. Published as `tinytext-layout`, with its own README.
-- [`crates/tinytext-glyph`](crates/tinytext-glyph): widths of Inter, JetBrains Mono and emoji, and an atlas and quads to draw them with on a GPU. Neither needs the
-  other, and its feature `layout` has them work together.
+- [`crates/tinytext-glyph`](crates/tinytext-glyph): widths of Inter, JetBrains Mono and emoji, and an atlas and quads to draw them with on a GPU. Neither knows of
+  the other, and two closures have them work together.
 
 ```sh
 cargo test
