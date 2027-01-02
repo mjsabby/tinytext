@@ -66,15 +66,14 @@ impl<const GLYPHS: usize> Atlas<GLYPHS> {
         mut draw: impl FnMut(&mut Painter<'_, GLYPHS>),
     ) -> Drawn {
         self.begin_frame();
-        let mut pass = |atlas: &mut Self| {
+        let mut pass = |atlas: &mut Self, backend: &mut dyn GlyphBackend| {
             atlas.begin_pass();
-            let mut painter =
-                Painter { atlas, backend: &mut *backend, scale, quads: &mut *quads, drawn: Drawn::default() };
+            let mut painter = Painter { atlas, backend, scale, quads: &mut *quads, drawn: Drawn::default() };
             draw(&mut painter);
             painter.drawn
         };
-        let drawn = pass(self);
-        if self.make_room() { pass(self) } else { drawn }
+        let drawn = pass(self, backend);
+        if self.make_room(backend) { pass(self, backend) } else { drawn }
     }
 }
 

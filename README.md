@@ -7,9 +7,12 @@ This repository is a Cargo workspace:
 - [`crates/tinytext-layout`](crates/tinytext-layout): wrapping, lines, carets and selection. Published as `tinytext-layout`, with its own README.
 - [`crates/tinytext-glyph`](crates/tinytext-glyph): widths of Inter, JetBrains Mono and emoji, and an atlas and quads to draw them with on a GPU. Neither knows of
   the other, and two closures have them work together.
+- [`crates/tinytext-os`](crates/tinytext-os): draws the letters for that atlas with Windows, Linux, macOS, iOS, Android or a browser. It is no default
+  member, as it is the only one that needs a system: ask for it with `-p tinytext-os`.
 
 ```sh
 cargo test
+cargo test -p tinytext-os
 cargo run -p tinytext-layout --example terminal -- 40 center "Some text to be laid out"
 ```
 

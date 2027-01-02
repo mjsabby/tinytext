@@ -15,6 +15,8 @@ struct Mock {
     /// Text, and emoji.
     pictures: [Vec<u32>; 2],
     asked: Vec<(FontFace, String, u16)>,
+    /// Which pictures were emptied, and how many letters had been asked for by then.
+    resets: Vec<(AtlasKind, usize)>,
     /// How far from a whole pixel each of those was asked for.
     shifts: Vec<f32>,
     /// What it can not draw.
@@ -31,6 +33,7 @@ impl Mock {
             side,
             pictures: [vec![!0; side * side], vec![!0; side * side]],
             asked: vec![],
+            resets: vec![],
             shifts: vec![],
             lacks: "",
             shape: (0.5, 0.75),
@@ -105,6 +108,10 @@ impl GlyphBackend for Mock {
             self.picture(kind)[at] = if is_inside { paint } else { 0 };
         }
         Some(RasterMetrics { slot, bearing_x: 1, bearing_y: h as i16 })
+    }
+
+    fn on_atlas_reset(&mut self, kind: AtlasKind) {
+        self.resets.push((kind, self.asked.len()));
     }
 }
 
@@ -255,6 +262,8 @@ fn a_full_picture_is_emptied_and_the_frame_begun_anew() {
         painter.text("🚀 hijklm", &INTER, 0.0, 20.0);
     });
     assert_eq!((calls, drawn.left_out, atlas.generation()), (2, 0, 1));
+    // It was told between the two, and only of the one picture. `h` was there already, and all six were drawn after that.
+    assert_eq!((mock.resets.split_off(0), mock.asked.len()), (vec![(AtlasKind::MaskR8, 5)], 5 + 6));
     // The emoji was in the other picture, and is there still.
     assert!(!mock.asked_for().contains(&"🚀".to_owned()));
     let letters = ["h", "i", "j", "k", "l", "m"].map(|letter| (FontFace::InterRegular, letter));
@@ -263,6 +272,7 @@ fn a_full_picture_is_emptied_and_the_frame_begun_anew() {
     // Now the emoji are too many, and the letters stay.
     let (_, quads) = frame(&mut atlas, &mut mock, |painter| painter.text("hi 🎉", &INTER, 0.0, 20.0));
     assert_eq!((mock.asked_for(), atlas.generation()), (vec!["🎉".to_owned(); 2], 2));
+    assert_eq!(mock.resets, [(AtlasKind::ColorRgba, 1)]);
     check(&mut mock, &quads, &[(FontFace::InterRegular, "h"), (FontFace::InterRegular, "i"), (FontFace::Emoji, "🎉")]);
 }
 

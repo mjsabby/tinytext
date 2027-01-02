@@ -76,6 +76,13 @@ pub trait GlyphBackend {
         shift: f32,
         alloc: &mut dyn FnMut(AtlasKind, u16, u16) -> Option<AtlasSlot>,
     ) -> Option<RasterMetrics>;
+
+    /// Everything in one of the pictures has just been thrown away, in the middle of [`Atlas::frame`]. What is asked for next may go where something
+    /// else was.
+    ///
+    /// Nothing has to be done if letters are written to the picture at once. If they wait somewhere, those for this picture can be forgotten.
+    /// [`Atlas::clear`] does not call this, as it knows of no backend.
+    fn on_atlas_reset(&mut self, _kind: AtlasKind) {}
 }
 
 /// The size at which something is drawn into a picture, in pixels. Text is drawn as large as it is seen, and emoji are made smaller from there.
@@ -343,8 +350,14 @@ impl<const GLYPHS: usize> Atlas<GLYPHS> {
     }
 
     /// Throws those pictures away that had no room for something, if that is of help. Says whether there are any, and the pass has to be done anew.
-    pub(crate) fn make_room(&mut self) -> bool {
-        let made = [&mut self.mask, &mut self.color].map(Sheet::make_room).contains(&true);
+    pub(crate) fn make_room(&mut self, backend: &mut dyn GlyphBackend) -> bool {
+        let mut made = false;
+        for kind in [AtlasKind::MaskR8, AtlasKind::ColorRgba] {
+            if self.sheet(kind).make_room() {
+                backend.on_atlas_reset(kind);
+                made = true;
+            }
+        }
         if made {
             self.generation = self.generation.wrapping_add(1);
         }
