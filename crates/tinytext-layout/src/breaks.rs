@@ -3,7 +3,7 @@
 //! This goes letter by letter, where a letter is a grapheme cluster: an emoji made of several characters is never taken apart.
 
 use crate::letters::{letter_at, letter_start};
-use core::iter;
+use core::iter::FusedIterator;
 
 /// Whether a line ends at a character whatever room there is.
 #[inline]
@@ -38,12 +38,34 @@ fn clings(c: char) -> bool {
         || holds_together(c)
 }
 
+const ASCII_CLINGS_LO: u64 = (1 << b'!')
+    | (1 << b'"')
+    | (1 << b'$')
+    | (1 << b'%')
+    | (1 << b'\'')
+    | (1 << b'(')
+    | (1 << b')')
+    | (1 << b',')
+    | (1 << b'.')
+    | (1 << b':')
+    | (1 << b';')
+    | (1 << b'?');
+const ASCII_CLINGS_HI: u64 = (1 << (b'[' - 64)) | (1 << (b']' - 64)) | (1 << (b'{' - 64)) | (1 << (b'}' - 64));
+
 #[inline]
 fn is_ascii_clings(b: u8) -> bool {
-    matches!(
-        b,
-        b'"' | b'\'' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'.' | b',' | b'!' | b'?' | b':' | b';' | b'$' | b'%'
-    )
+    if b < 64 {
+        (ASCII_CLINGS_LO >> b) & 1 != 0
+    } else if b < 128 {
+        (ASCII_CLINGS_HI >> (b & 63)) & 1 != 0
+    } else {
+        false
+    }
+}
+
+#[inline]
+fn any_non_clings(bytes: &[u8]) -> bool {
+    bytes.iter().any(|&b| !is_ascii_clings(b))
 }
 
 /// Whether a byte is printable ASCII other than `-` and `/`: it can never start a break or join with ASCII neighbours.
@@ -52,49 +74,292 @@ fn is_plain_word_byte(b: u8) -> bool {
     (b as i8) > (b' ' as i8) && b != b'-' && b != b'/'
 }
 
-/// Length of the leading run of plain word bytes. Short words finish inline; longer spans step in chunks on SIMD targets.
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SWAR_MIN_PLAIN: u64 = SWAR_LO.wrapping_mul(0x21);
+const SWAR_DASH: u64 = SWAR_LO.wrapping_mul(b'-' as u64);
+const SWAR_DASH_MASK: u64 = SWAR_LO.wrapping_mul(0xFD);
+
+/// Sets bit 7 of the lowest byte in `w` that is not a plain word byte (printable ASCII other than `-` and `/`).
+#[inline]
+fn swar_non_plain(w: u64) -> u64 {
+    let non_print = (w | w.wrapping_sub(SWAR_MIN_PLAIN)) & SWAR_HI;
+    let ds = (w ^ SWAR_DASH) & SWAR_DASH_MASK;
+    let is_ds = ds.wrapping_sub(SWAR_LO) & !ds & SWAR_HI;
+    non_print | is_ds
+}
+
+#[inline]
+fn plain_word_len_tail(bytes: &[u8]) -> usize {
+    for (i, &b) in bytes.iter().enumerate() {
+        if !is_plain_word_byte(b) {
+            return i;
+        }
+    }
+    bytes.len()
+}
+
+/// Length of the leading run of plain word bytes. Short words finish in one SWAR load; longer spans step in wide chunks.
 #[inline]
 fn plain_word_len(bytes: &[u8]) -> usize {
+    if let Some(first) = bytes.first_chunk::<8>() {
+        let bad = swar_non_plain(u64::from_le_bytes(*first));
+        if bad != 0 {
+            return (bad.trailing_zeros() >> 3) as usize;
+        }
+        if let Some(second) = bytes.get(8..16).and_then(<[u8]>::first_chunk::<8>) {
+            let bad = swar_non_plain(u64::from_le_bytes(*second));
+            if bad != 0 {
+                return 8_usize.wrapping_add((bad.trailing_zeros() >> 3) as usize);
+            }
+            let rest = bytes.get(16..).unwrap_or_default();
+            return if rest.is_empty() { 16 } else { 16_usize.wrapping_add(plain_word_len_long(rest)) };
+        }
+        return 8_usize.wrapping_add(plain_word_len_tail(bytes.get(8..).unwrap_or_default()));
+    }
+    plain_word_len_tail(bytes)
+}
+
+/// Scans past a long run of plain word bytes in vector-friendly (native/SIMD) or SWAR (scalar WASM) chunks.
+#[inline(never)]
+fn plain_word_len_long(bytes: &[u8]) -> usize {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_feature = "simd128"))]
     {
-        let mut at = 0_usize;
-        for &b in bytes.iter().take(16) {
-            if !is_plain_word_byte(b) {
-                return at;
-            }
-            at = at.saturating_add(1);
+        #[inline]
+        fn branchless(b: u8) -> bool {
+            ((b as i8) > (b' ' as i8)) & (b != b'-') & (b != b'/')
         }
-        let rest = bytes.get(at..).unwrap_or_default();
-        if rest.is_empty() { at } else { at.saturating_add(plain_word_len_long(rest)) }
+        let mut at = 0_usize;
+        // Keep `chunks_exact` rather than `as_chunks` (https://github.com/rust-lang/rust/issues/165050).
+        #[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
+        let chunks = bytes.chunks_exact(32);
+        let tail = chunks.remainder();
+        for chunk in chunks {
+            if !chunk.iter().fold(true, |ok, &b| ok & branchless(b)) {
+                let offset = chunk.iter().position(|&b| !is_plain_word_byte(b)).unwrap_or(0);
+                return at.wrapping_add(offset);
+            }
+            at = at.wrapping_add(32);
+        }
+        at.wrapping_add(plain_word_len_tail(tail))
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_feature = "simd128")))]
     {
-        bytes.iter().position(|&b| !is_plain_word_byte(b)).unwrap_or(bytes.len())
+        let mut at = 0_usize;
+        let (chunks8, rem8) = bytes.as_chunks::<8>();
+        let (pairs, rem_one) = chunks8.as_chunks::<2>();
+        for [c0, c1] in pairs {
+            let b0 = swar_non_plain(u64::from_le_bytes(*c0));
+            let b1 = swar_non_plain(u64::from_le_bytes(*c1));
+            if (b0 | b1) != 0 {
+                let offset = if b0 != 0 {
+                    (b0.trailing_zeros() >> 3) as usize
+                } else {
+                    8_usize.wrapping_add((b1.trailing_zeros() >> 3) as usize)
+                };
+                return at.wrapping_add(offset);
+            }
+            at = at.wrapping_add(16);
+        }
+        if let Some(c0) = rem_one.first() {
+            let b0 = swar_non_plain(u64::from_le_bytes(*c0));
+            if b0 != 0 {
+                return at.wrapping_add((b0.trailing_zeros() >> 3) as usize);
+            }
+            at = at.wrapping_add(8);
+        }
+        at.wrapping_add(plain_word_len_tail(rem8))
     }
 }
 
-/// Scans past a long run of plain word bytes in vector-friendly chunks.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_feature = "simd128"))]
-#[inline(never)]
-fn plain_word_len_long(bytes: &[u8]) -> usize {
-    #[inline]
-    fn branchless(b: u8) -> bool {
-        ((b as i8) > (b' ' as i8)) & (b != b'-') & (b != b'/')
-    }
-    let mut at = 0_usize;
-    // Keep `chunks_exact` rather than `as_chunks` (https://github.com/rust-lang/rust/issues/165050).
-    #[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
-    let chunks = bytes.chunks_exact(32);
-    for chunk in chunks {
-        if !chunk.iter().fold(true, |ok, &b| ok & branchless(b)) {
-            let offset = chunk.iter().position(|&b| !is_plain_word_byte(b)).unwrap_or(0);
-            return at.saturating_add(offset);
-        }
-        at = at.saturating_add(32);
-    }
-    let tail = bytes.get(at..).unwrap_or_default();
-    at.saturating_add(tail.iter().position(|&b| !is_plain_word_byte(b)).unwrap_or(tail.len()))
+/// What ended a break segment, so layout can skip redundant trimming, space checks, and soft-hyphen scans on the ASCII fast path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BreakKind {
+    /// Ends with a single ASCII space (`shown + 1 == end`, `bytes[shown] == b' '`), no line break, no soft hyphen.
+    SingleSpace,
+    /// Ends with `\n` after a plain word (`shown + 1 == end`), no soft hyphen.
+    HardBreak,
+    /// Ends immediately after a visible ASCII byte (`shown == end`), no space, no line break, no soft hyphen.
+    Plain,
+    /// General case (non-ASCII, multiple spaces, `\r\n`, soft hyphen, etc.).
+    Other,
 }
+
+#[derive(Clone, Copy)]
+pub(crate) struct Break {
+    pub shown: usize,
+    pub end: usize,
+    pub kind: BreakKind,
+}
+
+/// Internal break scanner yielding rich break metadata with zero heap allocation.
+pub(crate) struct Breaks<'a> {
+    text: &'a str,
+    at: usize,
+    /// Whether the word so far is more than dashes and punctuation.
+    is_inside: bool,
+}
+
+impl<'a> Breaks<'a> {
+    #[inline]
+    pub(crate) fn new(text: &'a str) -> Self {
+        Self { text, at: 0, is_inside: false }
+    }
+
+    #[inline]
+    pub(crate) fn next_break(&mut self) -> Option<Break> {
+        let bytes = self.text.as_bytes();
+        loop {
+            let rest = bytes.get(self.at..)?;
+            if rest.is_empty() {
+                return None;
+            }
+            // Most of a text is printable ASCII between spaces. Scan past it in one pass.
+            let run = plain_word_len(rest);
+            let after = self.at.wrapping_add(run);
+            let tail = rest.get(run..)?;
+            match tail {
+                [b' ', next, ..] if (*next as i8) > (b' ' as i8) => {
+                    let end = after.wrapping_add(1);
+                    self.at = end;
+                    self.is_inside = false;
+                    let kind = if run > 0 { BreakKind::SingleSpace } else { BreakKind::Other };
+                    return Some(Break { shown: after, end, kind });
+                }
+                // Space followed by common non-ASCII (emoji U+1F400..=U+1FAFF or curly quotes/ellipsis U+2018..=U+201F).
+                [b' ', 0xF0, 0x9F, 0x90..=0xAB, ..] | [b' ', 0xE2, 0x80, 0x98..=0x9F, ..] => {
+                    let end = after.wrapping_add(1);
+                    self.at = end;
+                    self.is_inside = false;
+                    let kind = if run > 0 { BreakKind::SingleSpace } else { BreakKind::Other };
+                    return Some(Break { shown: after, end, kind });
+                }
+                [b'\n', ..] => {
+                    let end = after.wrapping_add(1);
+                    self.at = end;
+                    self.is_inside = false;
+                    let kind = if run > 0 { BreakKind::HardBreak } else { BreakKind::Other };
+                    return Some(Break { shown: after, end, kind });
+                }
+                [] => {
+                    self.at = after;
+                    self.is_inside = false;
+                    let kind = if run > 0 { BreakKind::Plain } else { BreakKind::Other };
+                    return Some(Break { shown: after, end: after, kind });
+                }
+                [b'-', next, ..] if (*next as i8) > (b' ' as i8) => {
+                    self.is_inside = self.is_inside || rest.get(..run).is_some_and(any_non_clings);
+                    let end = after.wrapping_add(1);
+                    self.at = end;
+                    if self.is_inside && !next.is_ascii_digit() && *next != b'-' && !is_ascii_clings(*next) {
+                        return Some(Break { shown: end, end, kind: BreakKind::Plain });
+                    }
+                    continue;
+                }
+                // Curly quotes / ellipsis (`‘’“”…`) followed by plain ASCII never break or join with neighbours.
+                [0xE2, 0x80, 0x98..=0x9F | 0xA6, next, ..] if *next < 0x80 && *next != b'\r' => {
+                    self.is_inside = self.is_inside || rest.get(..run).is_some_and(any_non_clings);
+                    self.at = after.wrapping_add(3);
+                    continue;
+                }
+                // Plain emoji (optionally with skin tone modifier) followed by plain ASCII never breaks or joins with neighbours.
+                [0xF0, 0x9F, 0x90..=0xAB, _, next, ..] if *next < 0x80 && *next != b'\r' => {
+                    self.is_inside = true;
+                    self.at = after.wrapping_add(4);
+                    continue;
+                }
+                [0xF0, 0x9F, 0x90..=0xAB, _, 0xF0, 0x9F, 0x8F, 0xBB..=0xBF, next, ..]
+                    if *next < 0x80 && *next != b'\r' =>
+                {
+                    self.is_inside = true;
+                    self.at = after.wrapping_add(8);
+                    continue;
+                }
+                _ => {
+                    if let Some(found) = self.next_break_slow(rest, run, after, tail) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn next_break_slow(&mut self, rest: &[u8], run: usize, after: usize, tail: &[u8]) -> Option<Break> {
+        let bytes = self.text.as_bytes();
+        match tail {
+            [b'/', n1, n2, ..] if n1.is_ascii() && n2.is_ascii() => {
+                let prev_ok = match after.checked_sub(2).and_then(|p| bytes.get(p..after)) {
+                    Some([a, b]) if a.is_ascii() && b.is_ascii() => {
+                        Some(a.is_ascii_alphabetic() && b.is_ascii_alphabetic())
+                    }
+                    None => Some(false),
+                    _ => None,
+                };
+                if let Some(prev_alpha) = prev_ok {
+                    self.is_inside = true;
+                    let end = after.wrapping_add(1);
+                    self.at = end;
+                    if prev_alpha && n1.is_ascii_alphabetic() && n2.is_ascii_alphabetic() {
+                        return Some(Break { shown: end, end, kind: BreakKind::Plain });
+                    }
+                    return None;
+                }
+                self.is_inside = self.is_inside || rest.get(..run).is_some_and(any_non_clings);
+                self.at = after;
+            }
+            [b] if b.is_ascii() => {
+                let end = after.wrapping_add(1);
+                self.at = end;
+                self.is_inside = false;
+                return Some(Break { shown: end, end, kind: BreakKind::Other });
+            }
+            [next, ..] if next.is_ascii() => {
+                self.is_inside = self.is_inside || rest.get(..run).is_some_and(any_non_clings);
+                self.at = after;
+            }
+            // The last ASCII byte before non-ASCII can join with what comes next, such as an accent.
+            _ => {
+                let skipped = run.saturating_sub(1);
+                self.is_inside = self.is_inside || rest.get(..skipped).is_some_and(any_non_clings);
+                self.at = self.at.wrapping_add(skipped);
+            }
+        }
+        let (start, (c, end, next)) = (self.at, letter_at(self.text, self.at)?);
+        self.at = end;
+        let Some(next) = next else {
+            return Some(Break { shown: end, end, kind: BreakKind::Other });
+        };
+        if is_space(c) {
+            self.is_inside = false;
+            // Several spaces are one, and a line break ends the line after them.
+            if is_line_break(c) || !is_space(next) {
+                return Some(Break { shown: end, end, kind: BreakKind::Other });
+            }
+            return None;
+        }
+        let may_break = if is_dash(c) {
+            let is_number = c == '-' && next.is_ascii_digit();
+            self.is_inside && !is_number && !is_dash(next) && !is_space(next) && !clings(next)
+        } else {
+            c == '/' && is_between_words(self.text, start, end)
+        };
+        self.is_inside |= !is_dash(c) && !clings(c);
+        may_break.then_some(Break { shown: end, end, kind: BreakKind::Other })
+    }
+}
+
+impl Iterator for Breaks<'_> {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        self.next_break().map(|b| b.end)
+    }
+}
+
+impl FusedIterator for Breaks<'_> {}
 
 /// The places after which a line may be broken, as byte offsets, with the end of the text as the last one.
 ///
@@ -114,98 +379,7 @@ fn plain_word_len_long(bytes: &[u8]) -> usize {
 /// assert_eq!(parts, ["A ", "well-", "known ", "(and/", "or) ", "$5-10 ", "fix"]);
 /// ```
 pub fn breaks(text: &str) -> impl Iterator<Item = usize> {
-    let bytes = text.as_bytes();
-    // Whether the word so far is more than dashes and punctuation.
-    let (mut at, mut is_inside) = (0_usize, false);
-    iter::from_fn(move || {
-        loop {
-            if at >= bytes.len() {
-                return None;
-            }
-            // Most of a text is printable ASCII between spaces. Scan past it in one pass.
-            let rest = bytes.get(at..)?;
-            let run = plain_word_len(rest);
-            let after = at.saturating_add(run);
-            let tail = rest.get(run..)?;
-            match tail {
-                [] => {
-                    (at, is_inside) = (after, false);
-                    return Some(after);
-                }
-                [b' ', next, ..] if (*next as i8) > (b' ' as i8) => {
-                    (at, is_inside) = (after.saturating_add(1), false);
-                    return Some(at);
-                }
-                [b'\n', ..] => {
-                    (at, is_inside) = (after.saturating_add(1), false);
-                    return Some(at);
-                }
-                [b'-', next, ..] if (*next as i8) > (b' ' as i8) => {
-                    is_inside = is_inside || rest.get(..run).is_some_and(|s| s.iter().any(|&b| !is_ascii_clings(b)));
-                    at = after.saturating_add(1);
-                    if is_inside && !next.is_ascii_digit() && *next != b'-' && !is_ascii_clings(*next) {
-                        return Some(at);
-                    }
-                    continue;
-                }
-                [b'/', n1, n2, ..] if n1.is_ascii() && n2.is_ascii() => {
-                    let prev_ok = match after.checked_sub(2).and_then(|p| bytes.get(p..after)) {
-                        Some([a, b]) if a.is_ascii() && b.is_ascii() => {
-                            Some(a.is_ascii_alphabetic() && b.is_ascii_alphabetic())
-                        }
-                        None => Some(false),
-                        _ => None,
-                    };
-                    if let Some(prev_alpha) = prev_ok {
-                        is_inside = true;
-                        at = after.saturating_add(1);
-                        if prev_alpha && n1.is_ascii_alphabetic() && n2.is_ascii_alphabetic() {
-                            return Some(at);
-                        }
-                        continue;
-                    }
-                    is_inside = is_inside || rest.get(..run).is_some_and(|s| s.iter().any(|&b| !is_ascii_clings(b)));
-                    at = after;
-                }
-                [b] if b.is_ascii() => {
-                    (at, is_inside) = (after.saturating_add(1), false);
-                    return Some(at);
-                }
-                [next, ..] if next.is_ascii() => {
-                    is_inside = is_inside || rest.get(..run).is_some_and(|s| s.iter().any(|&b| !is_ascii_clings(b)));
-                    at = after;
-                }
-                // The last ASCII byte before non-ASCII can join with what comes next, such as an accent.
-                _ => {
-                    let skipped = run.saturating_sub(1);
-                    is_inside =
-                        is_inside || rest.get(..skipped).is_some_and(|s| s.iter().any(|&b| !is_ascii_clings(b)));
-                    at = at.saturating_add(skipped);
-                }
-            }
-            let (start, (c, end, next)) = (at, letter_at(text, at)?);
-            at = end;
-            let Some(next) = next else { return Some(at) };
-            if is_space(c) {
-                is_inside = false;
-                // Several spaces are one, and a line break ends the line after them.
-                if is_line_break(c) || !is_space(next) {
-                    return Some(at);
-                }
-                continue;
-            }
-            let may_break = if is_dash(c) {
-                let is_number = c == '-' && next.is_ascii_digit();
-                is_inside && !is_number && !is_dash(next) && !is_space(next) && !clings(next)
-            } else {
-                c == '/' && is_between_words(text, start, at)
-            };
-            is_inside |= !is_dash(c) && !clings(c);
-            if may_break {
-                return Some(at);
-            }
-        }
-    })
+    Breaks::new(text)
 }
 
 /// Whether there are two letters of the alphabet or more on both sides of something.

@@ -1,6 +1,6 @@
 //! Two large pictures with all letters that were drawn, so that each is drawn only once.
 
-use crate::router::{Cluster, FontFace};
+use crate::router::FontFace;
 
 /// How many pixels around a letter are kept clear. Where a picture is made larger or smaller, each pixel takes something of those next to it.
 pub const BORDER: u16 = 1;
@@ -79,6 +79,7 @@ pub trait GlyphBackend {
 }
 
 /// The size at which something is drawn into a picture, in pixels. Text is drawn as large as it is seen, and emoji are made smaller from there.
+#[inline]
 pub(crate) fn size_in_atlas(face: FontFace, size: f32) -> u16 {
     if face == FontFace::Emoji {
         return EMOJI_SIZES.into_iter().find(|large| f32::from(*large) >= size).unwrap_or(LARGEST_TEXT);
@@ -369,43 +370,145 @@ impl<const GLYPHS: usize> Atlas<GLYPHS> {
         }
     }
 
+    #[inline]
+    pub(crate) fn ages(&self) -> (u32, u32, u32) {
+        (self.mask.age, self.color.age, self.pass)
+    }
+
+    /// Fast inline probe-0 lookup for warm atlas hits (avoids enum return / stack copy in `Painter::text`).
+    #[inline(always)]
+    pub(crate) fn find_fast(&mut self, key: u64, mask_age: u32, color_age: u32, pass: u32) -> Option<RasterMetrics> {
+        if GLYPHS == 0 {
+            return None;
+        }
+        let at = ((key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize).checked_rem(GLYPHS)?;
+        let entry = self.entries.get(at)?;
+        if entry.key == key
+            && let Known::Drawn(metrics) = entry.known
+        {
+            let expected = if metrics.slot.kind == AtlasKind::MaskR8 { mask_age } else { color_age };
+            if entry.age == expected {
+                if entry.seen != pass {
+                    self.mark_seen(at, metrics.slot);
+                }
+                return Some(metrics);
+            }
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn mark_seen(&mut self, at: usize, slot: AtlasSlot) {
+        if let Some(entry) = self.entries.get_mut(at) {
+            entry.seen = self.pass;
+        }
+        let sheet = self.sheet(slot.kind);
+        sheet.seen = sheet.seen.saturating_add(area(slot.w, slot.h));
+    }
+
     /// Where a letter is in the pictures. If it is in neither, it is drawn.
-    pub(crate) fn find(
+    #[inline(never)]
+    pub(crate) fn find_glyph(
         &mut self,
-        cluster: &Cluster<'_>,
+        face: FontFace,
+        glyph: u32,
+        text: &str,
         size: u16,
         quarters: u8,
         backend: &mut dyn GlyphBackend,
     ) -> Found {
-        let key = u64::from(cluster.glyph) << 32
-            | u64::from(size) << 8
-            | u64::from(quarters & 3) << 4
-            | u64::from(cluster.face as u8);
-        for at in places::<GLYPHS>(key) {
-            match self.entries.get(at) {
-                Some(&Entry { key: other, age, seen, known }) if other == key && age == self.age_of(known) => {
-                    return self.ask(at, seen, known);
+        if GLYPHS == 0 {
+            return Found::NoRoom;
+        }
+        let key = u64::from(glyph) << 32 | u64::from(size) << 8 | u64::from(quarters & 3) << 4 | u64::from(face as u8);
+        let steps = REACH.min(GLYPHS);
+        let first = ((key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize).checked_rem(GLYPHS).unwrap_or(0);
+        let mut at = first;
+        let mut rem = steps;
+        while rem > 0 {
+            if let Some(&Entry { key: other, age, seen, known }) = self.entries.get(at) {
+                if other == key {
+                    if let Known::Drawn(metrics) = known {
+                        let expected =
+                            if metrics.slot.kind == AtlasKind::MaskR8 { self.mask.age } else { self.color.age };
+                        if age == expected {
+                            if seen != self.pass {
+                                self.ask_first(at, known);
+                            }
+                            return Found::Drawn(metrics);
+                        }
+                    } else if age == self.age_of(known) {
+                        return self.ask(at, seen, known);
+                    }
+                } else if other == 0 {
+                    break;
                 }
-                Some(entry) if entry.key != 0 => {}
-                _ => break,
+            }
+            at = at.wrapping_add(1);
+            if at == GLYPHS {
+                at = 0;
+            }
+            rem = rem.wrapping_sub(1);
+        }
+        self.find_slow(key, face, text, size, quarters, backend)
+    }
+
+    /// Second-probe lookup and cold rasterization path.
+    #[cold]
+    #[inline(never)]
+    fn find_slow(
+        &mut self,
+        key: u64,
+        face: FontFace,
+        text: &str,
+        size: u16,
+        quarters: u8,
+        backend: &mut dyn GlyphBackend,
+    ) -> Found {
+        // Check hash 2 only if hash 1 filled its entire probe window without an empty slot.
+        let steps = REACH.min(GLYPHS);
+        let first1 = ((key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize).checked_rem(GLYPHS).unwrap_or(0);
+        let mut check_second = true;
+        let mut at = first1;
+        for _ in 0..steps {
+            if let Some(entry) = self.entries.get(at)
+                && entry.key == 0
+            {
+                check_second = false;
+                break;
+            }
+            at = at.wrapping_add(1);
+            if at == GLYPHS {
+                at = 0;
+            }
+        }
+        if check_second {
+            let mut at = ((key.wrapping_mul(0xc2b2_ae3d_27d4_eb4f) >> 32) as usize).checked_rem(GLYPHS).unwrap_or(0);
+            for _ in 0..steps {
+                match self.entries.get(at) {
+                    Some(&Entry { key: other, age, seen, known }) if other == key && age == self.age_of(known) => {
+                        return self.ask(at, seen, known);
+                    }
+                    Some(entry) if entry.key != 0 => {}
+                    _ => break,
+                }
+                at = at.wrapping_add(1);
+                if at == GLYPHS {
+                    at = 0;
+                }
             }
         }
         // All have been asked for in this pass if there is nothing. The same ones will be in the next, so nobody changes places.
         let Some(at) = self.place_for(key) else { return Found::NoRoom };
         let mut lacking = None;
-        let found = backend.rasterize_into_atlas(
-            cluster.face,
-            cluster.text,
-            size,
-            f32::from(quarters & 3) / 4.0,
-            &mut |kind, w, h| {
-                let border = BORDER.saturating_mul(2);
-                let (w, h) = (w.saturating_add(border), h.saturating_add(border));
-                let place = self.sheet(kind).place(w, h);
-                lacking = if place.is_none() { Some(Known::NoRoom(kind, w, h)) } else { lacking };
-                place.map(|(x, y)| AtlasSlot { kind, x, y, w, h })
-            },
-        );
+        let found = backend.rasterize_into_atlas(face, text, size, f32::from(quarters & 3) / 4.0, &mut |kind, w, h| {
+            let border = BORDER.saturating_mul(2);
+            let (w, h) = (w.saturating_add(border), h.saturating_add(border));
+            let place = self.sheet(kind).place(w, h);
+            lacking = if place.is_none() { Some(Known::NoRoom(kind, w, h)) } else { lacking };
+            place.map(|(x, y)| AtlasSlot { kind, x, y, w, h })
+        });
         let known = found.map_or(lacking.unwrap_or(Known::Missing), Known::Drawn);
         let (age, seen) = (self.age_of(known), self.pass.wrapping_sub(2));
         if let Some(entry) = self.entries.get_mut(at) {
@@ -445,6 +548,8 @@ impl<const GLYPHS: usize> Atlas<GLYPHS> {
     }
 
     /// Counts a letter in, once in each pass.
+    #[cold]
+    #[inline(never)]
     fn ask_first(&mut self, at: usize, known: Known) {
         if let Some(entry) = self.entries.get_mut(at) {
             entry.seen = self.pass;
@@ -463,8 +568,20 @@ impl<const GLYPHS: usize> Atlas<GLYPHS> {
 /// Where something may be among so many: next to one place, or next to another if that is too crowded.
 fn places<const GLYPHS: usize>(key: u64) -> impl Iterator<Item = usize> {
     let near = move |factor: u64| {
-        let first = (key.wrapping_mul(factor) >> 32) as usize;
-        (0..REACH.min(GLYPHS)).filter_map(move |step| first.wrapping_add(step).checked_rem(GLYPHS))
+        let mut at = ((key.wrapping_mul(factor) >> 32) as usize).checked_rem(GLYPHS).unwrap_or(0);
+        let mut rem = REACH.min(GLYPHS);
+        core::iter::from_fn(move || {
+            if rem == 0 {
+                return None;
+            }
+            let out = at;
+            at = at.wrapping_add(1);
+            if at == GLYPHS {
+                at = 0;
+            }
+            rem = rem.wrapping_sub(1);
+            Some(out)
+        })
     };
     near(0x9e37_79b9_7f4a_7c15).chain(near(0xc2b2_ae3d_27d4_eb4f))
 }

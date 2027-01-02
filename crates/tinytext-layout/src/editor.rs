@@ -368,10 +368,18 @@ impl<M: Measure> Editor<M> {
     fn paragraphs_around(&self, range: Range<usize>) -> Range<usize> {
         let (lines, is_broken) = (&self.layout.lines, |line: &Line| line.ending == Ending::Break);
         let first = lines.partition_point(|line| line.range.start < range.start).saturating_sub(1);
-        let last = lines.partition_point(|line| line.range.end <= range.end);
-        let start = lines.iter().take(first).rposition(is_broken).map_or(0, |line| line.saturating_add(1));
+        let last = if range.start == range.end {
+            let mut idx = first;
+            while lines.get(idx).is_some_and(|line| line.range.end <= range.end) {
+                idx = idx.wrapping_add(1);
+            }
+            idx
+        } else {
+            lines.partition_point(|line| line.range.end <= range.end)
+        };
+        let start = lines.iter().take(first).rposition(is_broken).map_or(0, |line| line.wrapping_add(1));
         let rest = lines.iter().skip(last).position(is_broken);
-        start..rest.map_or(lines.len(), |rest| last.saturating_add(rest).saturating_add(1))
+        start..rest.map_or(lines.len(), |rest| last.wrapping_add(rest).wrapping_add(1))
     }
 
     /// Lays whole paragraphs out anew that have become so many bytes longer. Those below them stay as they are, and only move.
@@ -379,9 +387,10 @@ impl<M: Measure> Editor<M> {
         let Layout { lines: all, pieces: all_pieces, width, height } = &mut self.layout;
         let old = all.get(lines.clone()).unwrap_or_default();
         let (Some(first), Some(last)) = (old.first(), old.last()) else { return };
-        let (start, end) = (first.range.start, last.range.end.wrapping_add(more));
+        let (start, end_byte) = (first.range.start, last.range.end.wrapping_add(more));
         let (pieces, mut y) = (first.pieces.start..last.pieces.end, first.y);
-        let text = Text::new(self.text.get(start..end).unwrap_or_default(), &self.style, &self.measure);
+        let old_para_max = old.iter().map(|line| line.width).fold(0.0_f32, f32::max);
+        let text = Text::new(self.text.get(start..end_byte).unwrap_or_default(), &self.style, &self.measure);
         text.lay_out_into(self.width, Align::Start, &mut self.spare);
         let Layout { lines: new, pieces: new_pieces, .. } = &mut self.spare;
         if lines.end < all.len() {
@@ -390,26 +399,85 @@ impl<M: Measure> Editor<M> {
         }
         // All lines are in one style, so their letters stand as far below their top as those of the first do.
         let above = new.first().map_or(0.0, |line| line.baseline);
-        let (more_lines, more_pieces) =
-            (new.len().wrapping_sub(lines.len()), new_pieces.len().wrapping_sub(pieces.len()));
-        let (end, pieces_end) = (lines.start.saturating_add(new.len()), pieces.start.saturating_add(new_pieces.len()));
         let (from_line, from_piece) = (lines.start, pieces.start);
-        all.splice(lines, new.drain(..));
-        all_pieces.splice(pieces, new_pieces.drain(..));
-        let by = |range: &Range<usize>, more: usize| range.start.wrapping_add(more)..range.end.wrapping_add(more);
-        for (at, line) in all.iter_mut().enumerate().skip(from_line) {
-            let (bytes, pieces) = if at < end { (start, from_piece) } else { (more, more_pieces) };
-            (line.range, line.pieces) = (by(&line.range, bytes), by(&line.pieces, pieces));
+        let new_len = new.len();
+        let new_pieces_len = new_pieces.len();
+        let same_lines = new_len == lines.len();
+        let same_pieces = new_pieces_len == pieces.len();
+        let (more_lines, more_pieces) = (new_len.wrapping_sub(lines.len()), new_pieces_len.wrapping_sub(pieces.len()));
+
+        let by = |range: &Range<usize>, delta: usize| range.start.wrapping_add(delta)..range.end.wrapping_add(delta);
+        // Relocate the newly laid-out paragraph while it is tiny and hot in L1 cache.
+        let mut new_para_max = 0.0_f32;
+        for line in new.iter_mut() {
+            line.range = by(&line.range, start);
+            line.pieces = by(&line.pieces, from_piece);
             (line.y, line.baseline) = (y, y + above);
             y += line.height;
+            new_para_max = new_para_max.max(line.width);
         }
-        for (at, piece) in all_pieces.iter_mut().enumerate().skip(from_piece) {
-            let (bytes, lines) = if at < pieces_end { (start, from_line) } else { (more, more_lines) };
-            (piece.range, piece.line) = (by(&piece.range, bytes), piece.line.wrapping_add(lines));
-            piece.baseline = all.get(piece.line).map_or(0.0, |line| line.baseline);
+        for piece in new_pieces.iter_mut() {
+            let local_line = piece.line;
+            piece.range = by(&piece.range, start);
+            piece.line = local_line.wrapping_add(from_line);
+            piece.baseline = new.get(local_line).map_or(0.0, |line| line.baseline);
         }
-        *height = y;
-        *width = all.iter().map(|line| line.width).fold(0.0, f32::max);
+
+        let end = from_line.wrapping_add(new_len);
+        let pieces_end = from_piece.wrapping_add(new_pieces_len);
+        if same_lines {
+            if let Some(slot) = all.get_mut(lines) {
+                slot.clone_from_slice(new);
+            }
+            new.clear();
+        } else {
+            all.splice(lines, new.drain(..));
+        }
+        if same_pieces {
+            if let Some(slot) = all_pieces.get_mut(pieces) {
+                slot.clone_from_slice(new_pieces);
+            }
+            new_pieces.clear();
+        } else {
+            all_pieces.splice(pieces, new_pieces.drain(..));
+        }
+
+        if same_lines {
+            // Line count is unchanged and all lines share one style, so every following line keeps its exact y and baseline.
+            if more != 0 || !same_pieces {
+                for line in all.get_mut(end..).unwrap_or_default() {
+                    line.range = by(&line.range, more);
+                    if !same_pieces {
+                        line.pieces = by(&line.pieces, more_pieces);
+                    }
+                }
+            }
+            if more != 0 {
+                for piece in all_pieces.get_mut(pieces_end..).unwrap_or_default() {
+                    piece.range = by(&piece.range, more);
+                }
+            }
+        } else {
+            for line in all.get_mut(end..).unwrap_or_default() {
+                line.range = by(&line.range, more);
+                line.pieces = by(&line.pieces, more_pieces);
+                let baseline = y + above;
+                (line.y, line.baseline) = (y, baseline);
+                y += line.height;
+                for piece in all_pieces.get_mut(line.pieces.clone()).unwrap_or_default() {
+                    piece.range = by(&piece.range, more);
+                    piece.line = piece.line.wrapping_add(more_lines);
+                    piece.baseline = baseline;
+                }
+            }
+            *height = y;
+        }
+
+        if new_para_max >= *width {
+            *width = new_para_max;
+        } else if old_para_max >= *width {
+            *width = all.iter().map(|line| line.width).fold(0.0, f32::max);
+        }
     }
 
     fn set(&mut self, [anchor, focus]: [Caret; 2], grain: Grain) {

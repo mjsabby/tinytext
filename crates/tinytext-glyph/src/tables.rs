@@ -6,6 +6,9 @@ use core::cmp::Ordering;
 /// Stands for the width of a character that a font does not have.
 const NOT_THERE: u16 = u16::MAX;
 
+/// Number of printable ASCII characters (`' '..='~'`), which occupy places `0..ASCII_COUNT`.
+pub(crate) const ASCII_COUNT: usize = 95;
+
 /// A cut of Inter. Its widths are in 1/2048 of its size, as all others are.
 pub(crate) struct Inter {
     pub above: u16,
@@ -37,15 +40,27 @@ impl Inter {
         self.tabular.get(place).copied().filter(|width| *width != 0)
     }
 
+    /// Row offset into `self.kerns` for a left character's table place (0 is guaranteed to be a zero-kern row).
+    #[inline]
+    pub fn row_offset(&self, left: usize) -> usize {
+        match self.left.get(left) {
+            Some(&row) => usize::from(row).wrapping_mul(usize::from(self.columns)),
+            None => 0,
+        }
+    }
+
+    /// Kerning between a precomputed `row_offset` and a right character's table place.
+    #[inline]
+    pub fn kern_from_row(&self, row_off: usize, right: usize) -> i16 {
+        let Some(&column) = self.right.get(right) else { return 0 };
+        let Some(&step) = self.kerns.get(row_off.wrapping_add(usize::from(column))) else { return 0 };
+        self.steps.get(usize::from(step)).copied().unwrap_or(0)
+    }
+
     /// How much closer two characters are to each other than their widths say, or farther apart.
     #[inline]
     pub fn kern(&self, left: usize, right: usize) -> i16 {
-        let found = || {
-            let (row, column) = (*self.left.get(left)?, *self.right.get(right)?);
-            let at = usize::from(row).saturating_mul(self.columns.into()).saturating_add(column.into());
-            self.steps.get(usize::from(*self.kerns.get(at)?)).copied()
-        };
-        found().unwrap_or(0)
+        self.kern_from_row(self.row_offset(left), right)
     }
 }
 
@@ -118,13 +133,21 @@ fn child(first: u16, count: u16, c: char) -> Option<(u32, &'static EmojiNode)> {
 pub(crate) fn place_of(c: char) -> Option<usize> {
     if matches!(c, ' '..='~') {
         // These are the first ones.
-        return (c as usize).checked_sub(0x20);
+        return Some((c as usize).wrapping_sub(0x20));
     }
+    place_of_non_ascii(c)
+}
+
+#[cold]
+#[inline(never)]
+fn place_of_non_ascii(c: char) -> Option<usize> {
     let (first, _, place) = BLOCKS.get(block_of(&BLOCKS, c, |block| (block.0, block.1))?)?;
     usize::from(*place).checked_add((c as usize).checked_sub(*first as usize)?)
 }
 
 /// Whether there is nothing to be seen of a character in the fonts.
+#[cold]
+#[inline(never)]
 pub(crate) fn is_blank(c: char) -> bool {
     BLANK.binary_search(&c).is_ok()
 }
@@ -163,6 +186,29 @@ mod tests {
             assert_eq!(place_of(c), Some(place), "{c:?}");
             assert!(INTER_REGULAR.width(place).is_some() || MONO.has(place), "{c:?}");
             assert_eq!(INTER_REGULAR.width(place).is_some(), INTER_SEMI_BOLD.width(place).is_some(), "{c:?}");
+        }
+        // Every printable ASCII character is in all three fonts, and kerning row 0 is all zeros.
+        for p in 0..ASCII_COUNT {
+            assert!(INTER_REGULAR.width(p).is_some() && INTER_SEMI_BOLD.width(p).is_some() && MONO.has(p));
+        }
+        for inter in [&INTER_REGULAR, &INTER_SEMI_BOLD] {
+            for c in 0..usize::from(inter.columns) {
+                assert_eq!(inter.steps[usize::from(inter.kerns[c])], 0);
+            }
+            // Curly quotes U+2018..=U+201E are at places 263..=269 in both Inter cuts.
+            for (off, ch) in ('\u{2018}'..='\u{201e}').enumerate() {
+                assert_eq!(place_of(ch), Some(263 + off));
+                assert!(inter.width(263 + off).is_some());
+                assert_eq!(inter.tabular(263 + off), None);
+            }
+        }
+        // Verify fast rejection bound in `Found::emoji`.
+        for node in &EMOJI[..usize::from(ROOTS)] {
+            let c = char::from_u32(node.bits & !(IS_WHOLE | IS_TEXT)).unwrap();
+            assert!(c >= '\u{203c}' || matches!(c, '#' | '*' | '0'..='9' | '\u{a9}' | '\u{ae}'), "{c:?}");
+        }
+        for &(first, _) in &PICTOGRAPHIC {
+            assert!(first >= '\u{203c}' || matches!(first, '#' | '*' | '0'..='9' | '\u{a9}' | '\u{ae}'), "{first:?}");
         }
     }
 
