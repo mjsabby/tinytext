@@ -118,8 +118,8 @@ pub struct Cluster<'t> {
 /// The letters of a text in a line, each with the font that has it.
 ///
 /// - Most are in the font that is asked for. Inter has no boxes and sparklines, which are from JetBrains Mono then, and the other way round.
-/// - Emoji are taken whole. `❤`, `↔` and `1` are text unless U+FE0F or U+20E3 comes after them. Of those that neither font has as text, such as
-///   `✔` and `⌚`, the emoji is drawn whatever comes after them.
+/// - Emoji are taken whole. `❤`, `✔` and `1` are text unless U+FE0F or U+20E3 comes after them. Of those that neither font has as text, such as
+///   `✈` and `⌚`, the emoji is drawn whatever comes after them.
 /// - Of a sequence that is no known emoji, all parts that are one are drawn next to each other. What held them together is not seen.
 /// - What is in no font at all is left to what draws it, and takes as much room as such a letter has most often.
 ///
@@ -480,18 +480,54 @@ mod tests {
             assert_eq!(routed(&format!("{sign}\u{fe0f}"), INTER), [(FontFace::InterRegular, sign, 6)]);
         }
         // Neither Inter nor JetBrains Mono has these.
-        for emoji in ["✔", "✈", "☑", "⌚", "⌚\u{fe0e}"] {
+        for emoji in ["✈", "☎", "⌚", "⌚\u{fe0e}", "✔\u{fe0f}", "☑\u{fe0f}"] {
             assert_eq!(one(emoji, INTER).face, FontFace::Emoji, "{emoji}");
+        }
+        // Nor these, but they are made of what both have, for lists of things to do. They are of one size, and in the colour of the text.
+        for (font, face) in [(INTER, FontFace::InterRegular), (Font::MonoRegular, FontFace::MonoRegular)] {
+            for sign in ["☐", "☑", "☒", "✔", "✖", "✘"] {
+                assert_eq!((one(sign, font).face, one(sign, font).is_blank), (face, false), "{sign}");
+            }
+            assert!(units("☐", font) == units("☑", font) && units("☐", font) == units("☒", font));
+            assert_eq!(units("✔", font), units("✓", font));
         }
     }
 
     #[test]
     fn the_same_emoji_has_the_same_number() {
-        assert_eq!(one("✔", INTER).glyph, one("✔\u{fe0f}", INTER).glyph);
+        assert_eq!(one("✈", INTER).glyph, one("✈\u{fe0f}", INTER).glyph);
         assert_eq!(one("1\u{20e3}", INTER).glyph, one("1\u{fe0f}\u{20e3}", INTER).glyph);
         assert_ne!(one("👍", INTER).glyph, one("👍🏽", INTER).glyph);
         assert_ne!(one("🇺🇸", INTER).glyph, one("🇬🇧", INTER).glyph);
         assert_ne!(one("🇽🇽", INTER).glyph, one("🇽🇾", INTER).glyph);
+    }
+
+    /// Letters are kept by their number, so one with the number of another would be drawn in its place. What no font has is no exception.
+    #[test]
+    fn no_two_letters_have_the_same_number() {
+        let accents = || '\u{300}'..='\u{36f}';
+        let accented = ('!'..='ʯ').chain(['漢', '\u{10ffff}']).flat_map(|c| accents().map(move |accent| [c, accent]));
+        let flags = ('🇦'..='🇿').flat_map(|a| ('🇦'..='🇿').map(move |b| [a, b]));
+        let pairs = || accented.clone().chain(flags.clone());
+        for font in [COLUMNS, Font::MonoRegular] {
+            let mut known = std::collections::HashMap::new();
+            let mut kinds = 0;
+            let texts =
+                (0..=0x10_ffff).filter_map(char::from_u32).map(|c| ([c, '\0'], 1)).chain(pairs().map(|pair| (pair, 2)));
+            for (chars, count) in texts {
+                let mut bytes = [0; 8];
+                let len = chars[..count].iter().fold(0, |at, c| at + c.encode_utf8(&mut bytes[at..]).len());
+                let found = clusters(std::str::from_utf8(&bytes[..len]).unwrap(), font).next().unwrap();
+                if found.is_blank {
+                    continue;
+                }
+                let mut all = found.text.chars();
+                let drawn = [all.next(), all.next()];
+                kinds += usize::from(known.insert((found.face, found.glyph), drawn).is_none());
+                assert_eq!(known.insert((found.face, found.glyph), drawn), Some(drawn), "{chars:?}");
+            }
+            assert!(kinds > 1_100_000, "{kinds}");
+        }
     }
 
     #[test]
@@ -564,7 +600,7 @@ mod tests {
         assert_eq!(one("─", SEMI_BOLD).face, FontFace::MonoRegular);
         assert_eq!(one("❤", Font::MonoRegular).face, FontFace::InterRegular);
         // Nobody has these, but they are signs in the colour of the text.
-        for sign in ["☐", "☒"] {
+        for sign in ["☓", "⚐"] {
             assert_eq!(routed(sign, INTER), [(FontFace::InterRegular, sign, 3)]);
         }
         assert_eq!((one("漢", INTER).face, one("漢", INTER).is_blank), (FontFace::InterRegular, false));

@@ -24,6 +24,7 @@
 //!         face: FontFace,
 //!         _cluster: &str,
 //!         size_px: u16,
+//!         _shift: f32,
 //!         alloc: &mut dyn FnMut(AtlasKind, u16, u16) -> Option<AtlasSlot>,
 //!     ) -> Option<RasterMetrics> {
 //!         let kind = if face == FontFace::Emoji { AtlasKind::ColorRgba } else { AtlasKind::MaskR8 };
@@ -45,8 +46,7 @@
 //! assert_eq!((drawn.quads, drawn.left_out), (11, 0));
 //! ```
 //!
-//! What draws the letters has to use the same fonts as the tables were made from. Inter has to have `opsz` at 14, whatever its size: a browser
-//! sets that by the size unless it is told not to, and letters are narrower then.
+//! What draws the letters has to use the same fonts as the tables were made from. `tools/build_tables.py --fonts` writes them.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]

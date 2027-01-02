@@ -6,23 +6,22 @@ Everything that is seen is then drawn with one instanced draw call.
 ## Fonts
 
 The letters have to be as wide as they were measured, so the fonts have to be the ones that the tables were made from. `tools/build_tables.py
---fonts DIR` writes those two cuts of Inter. A canvas can not be told about `tnum`, so that is a font of its own here:
+--fonts DIR` writes them. They are 79 KB for all three:
 
 ```js
 const fonts = self.fonts ?? document.fonts; // In a worker, and in a page.
 const load = (family, url, about) => new FontFace(family, `url(${url})`, about).load().then((face) => fonts.add(face));
 await Promise.all([
-  load("Inter", "Inter-Regular.ttf", { weight: "400" }),
-  load("Inter", "Inter-SemiBold.ttf", { weight: "600" }),
-  load("Inter Tnum", "Inter-Regular.ttf", { weight: "400", featureSettings: '"tnum"' }),
-  load("Inter Tnum", "Inter-SemiBold.ttf", { weight: "600", featureSettings: '"tnum"' }),
-  load("JetBrains Mono", "JetBrainsMono-Regular.ttf", {}),
+  load("Inter", "Inter.woff2", { weight: "400 600" }),
+  load("Inter Tnum", "InterTnum.woff2", { weight: "400 600" }),
+  load("JetBrains Mono", "JetBrainsMono.woff2", {}),
 ]);
 ```
 
 Load them before the first frame. If a font comes later, call `Atlas::clear`: what was drawn until then is in another font.
 
-With the variable Inter instead, give `variationSettings: '"opsz" 14'` as well. Without it letters get narrower as they get larger.
+A canvas can not be told about `tnum`, nor about `opsz`. Neither has to be known here. Inter Tnum is a font of its own, in which `1` is the one for
+columns, and both stay at `opsz` 14, where any other variable Inter gets narrower as it gets larger.
 
 ## The adapter
 
@@ -30,45 +29,64 @@ With the variable Inter instead, give `variationSettings: '"opsz" 14'` as well. 
 // In the order of FontFace.
 const FONTS = [
   (px) => `400 ${px}px Inter`,
-  (px) => `400 ${px}px "Inter Tnum"`,
+  (px) => `400 ${px}px "Inter Tnum", Inter`,
   (px) => `600 ${px}px Inter`,
-  (px) => `600 ${px}px "Inter Tnum"`,
+  (px) => `600 ${px}px "Inter Tnum", Inter`,
   (px) => `400 ${px}px "JetBrains Mono"`,
   (px) => `${px}px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif`,
 ];
 const EMOJI = 5;
+// In the order of AtlasKind.
+const FORMATS = ["r8unorm", "rgba8unorm"];
+const LARGEST_LETTER = 1024;
 
 export class Stamp {
   constructor(device, side) {
-    const usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT;
-    // In the order of AtlasKind.
-    this.textures = ["r8unorm", "rgba8unorm"].map((format) => device.createTexture({ size: [side, side], format, usage }));
-    this.queue = device.queue;
-    this.canvas = new OffscreenCanvas(side, side);
+    this.device = device;
+    this.textures = [this.texture(0, side), this.texture(1, side)];
+    this.canvas = new OffscreenCanvas(LARGEST_LETTER, LARGEST_LETTER);
     this.context = this.canvas.getContext("2d");
     this.context.textRendering = "geometricPrecision";
     this.context.fillStyle = "white"; // Its red is as much as its alpha then, and red is all that r8unorm keeps.
   }
 
+  texture(kind, side) {
+    const { TEXTURE_BINDING, COPY_SRC, COPY_DST, RENDER_ATTACHMENT } = GPUTextureUsage;
+    const usage = TEXTURE_BINDING | COPY_SRC | COPY_DST | RENDER_ATTACHMENT;
+    return this.device.createTexture({ size: [side, side], format: FORMATS[kind], usage });
+  }
+
+  // Makes a picture larger. All that is in it stays where it is. Make another bind group after this.
+  grow(kind, side) {
+    const old = this.textures[kind];
+    this.textures[kind] = this.texture(kind, side);
+    const encoder = this.device.createCommandEncoder();
+    encoder.copyTextureToTexture({ texture: old }, { texture: this.textures[kind] }, [old.width, old.height]);
+    this.device.queue.submit([encoder.finish()]);
+    old.destroy();
+  }
+
   // How large the letter is, and where it begins. Nothing if there is nothing to see.
-  measure(face, cluster, px) {
+  measure(face, cluster, px, shift) {
     this.context.font = FONTS[face](px);
     // Some emoji are text unless they are told not to be.
     this.text = face === EMOJI && [...cluster].length === 1 ? cluster + "\uFE0F" : cluster;
     const box = this.context.measureText(this.text);
-    this.left = Math.floor(-box.actualBoundingBoxLeft);
+    this.shift = shift;
+    this.left = Math.floor(shift - box.actualBoundingBoxLeft);
     this.above = Math.ceil(box.actualBoundingBoxAscent);
-    const w = Math.ceil(box.actualBoundingBoxRight) - this.left;
+    const w = Math.ceil(shift + box.actualBoundingBoxRight) - this.left;
     const h = Math.ceil(box.actualBoundingBoxDescent) + this.above;
-    return w > 0 && h > 0 ? Int16Array.of(w, h, this.left, this.above) : undefined;
+    const fits = Math.min(w, h) > 0 && Math.max(w, h) <= LARGEST_LETTER - 2;
+    return fits ? Int16Array.of(w, h, this.left, this.above) : undefined;
   }
 
   // Draws what was measured last, with a clear pixel on each side.
   stamp(kind, x, y, w, h) {
     this.context.clearRect(0, 0, w, h);
-    this.context.fillText(this.text, 1 - this.left, 1 + this.above);
+    this.context.fillText(this.text, 1 - this.left + this.shift, 1 + this.above);
     const to = { texture: this.textures[kind], origin: [x, y], premultipliedAlpha: true };
-    this.queue.copyExternalImageToTexture({ source: this.canvas }, to, [w, h]);
+    this.device.queue.copyExternalImageToTexture({ source: this.canvas }, to, [w, h]);
   }
 }
 ```
@@ -76,16 +94,20 @@ export class Stamp {
 In Rust, with `wasm-bindgen`:
 
 ```rust
-use tinytext_glyph::{AtlasKind, AtlasSlot, FontFace, GlyphBackend, RasterMetrics};
+use tinytext_glyph::{
+    Atlas, AtlasKind, AtlasSlot, Drawn, FontFace, GlyphBackend, GlyphQuad, Painter, RasterMetrics,
+};
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
 extern "C" {
     pub type Stamp;
     #[wasm_bindgen(method)]
-    fn measure(this: &Stamp, face: u8, cluster: &str, px: u16) -> Option<Vec<i16>>;
+    fn measure(this: &Stamp, face: u8, cluster: &str, px: u16, shift: f32) -> Option<Vec<i16>>;
     #[wasm_bindgen(method)]
     fn stamp(this: &Stamp, kind: u8, x: u16, y: u16, w: u16, h: u16);
+    #[wasm_bindgen(method)]
+    fn grow(this: &Stamp, kind: u8, side: u16);
 }
 
 impl GlyphBackend for Stamp {
@@ -94,14 +116,33 @@ impl GlyphBackend for Stamp {
         face: FontFace,
         cluster: &str,
         size_px: u16,
+        shift: f32,
         alloc: &mut dyn FnMut(AtlasKind, u16, u16) -> Option<AtlasSlot>,
     ) -> Option<RasterMetrics> {
-        let [w, h, bearing_x, bearing_y] = self.measure(face as u8, cluster, size_px)?.try_into().ok()?;
+        let [w, h, bearing_x, bearing_y] = self.measure(face as u8, cluster, size_px, shift)?.try_into().ok()?;
         let kind = if face == FontFace::Emoji { AtlasKind::ColorRgba } else { AtlasKind::MaskR8 };
         let slot = alloc(kind, w.try_into().ok()?, h.try_into().ok()?)?;
         self.stamp(kind as u8, slot.x, slot.y, slot.w, slot.h);
         Some(RasterMetrics { slot, bearing_x, bearing_y })
     }
+}
+
+/// A frame, with larger pictures if it needs them. 4096 pixels take 16 MB for text and 64 MB for emoji, so there is no need for more.
+fn frame(
+    atlas: &mut Atlas<4096>,
+    stamp: &mut Stamp,
+    scale: f32,
+    quads: &mut [GlyphQuad],
+    mut draw: impl FnMut(&mut Painter<'_, 4096>),
+) -> Drawn {
+    let mut drawn = atlas.frame(stamp, scale, quads, &mut draw);
+    // device.limits.maxTextureDimension2D may be less than that.
+    while let Some((kind, side)) = atlas.too_small(4096) {
+        stamp.grow(kind as u8, side);
+        atlas.grow(kind, side);
+        drawn = atlas.frame(stamp, scale, quads, &mut draw);
+    }
+    drawn
 }
 ```
 
@@ -119,7 +160,7 @@ struct Quad {
 
 struct Corner {
   @builtin(position) at: vec4f,
-  @location(0) uv: vec2f,
+  @location(0) uv: vec2f, // In pixels of the picture.
   @location(1) color: vec4f,
   @location(2) @interpolate(flat) flags: u32,
 }
@@ -132,17 +173,24 @@ struct Corner {
 @vertex fn corner(@builtin(vertex_index) index: u32, quad: Quad) -> Corner {
   let share = vec2f(f32(index & 1), f32(index >> 1));
   let at = (quad.pos + share * quad.size) / screen * 2 - 1;
-  let uv = (vec2f(quad.uv_pos) + share * vec2f(quad.uv_size)) / vec2f(textureDimensions(mask));
+  let uv = vec2f(quad.uv_pos) + share * vec2f(quad.uv_size);
   return Corner(vec4f(at.x, -at.y, 0, 1), uv, quad.color, quad.flags);
 }
 
 @fragment fn pixel(in: Corner) -> @location(0) vec4f {
-  let covered = textureSampleLevel(mask, linear, in.uv, 0).r;
-  let picture = textureSampleLevel(color, linear, in.uv, 0);
+  let covered = textureSampleLevel(mask, linear, in.uv / vec2f(textureDimensions(mask)), 0).r;
+  let picture = textureSampleLevel(color, linear, in.uv / vec2f(textureDimensions(color)), 0);
   let text = vec4f(in.color.rgb * in.color.a, in.color.a) * covered;
   return select(text, picture * in.color.a, (in.flags & 1) == 1);
 }
 ```
+
+Everything is multiplied with its alpha once, and once only. A canvas keeps emoji like that, `premultipliedAlpha` has the copy leave them so, and the
+blending below takes them as they are. Only text, of which the picture has no colour, is multiplied here.
+
+`format` below is what `navigator.gpu.getPreferredCanvasFormat()` says, and not one that ends in `-srgb`. Colours are blended as they are then, which
+is how browsers blend text. Otherwise light text on a dark ground gets fatter, dark text on a light one gets thinner, and `color` would have to be
+made linear.
 
 ## The draw call
 
@@ -166,7 +214,15 @@ export function createPipeline(device, format, code) {
   });
 }
 
-// `group` has the size of the screen, both textures and a linear sampler. `quads` is a buffer with what `Atlas::frame` has written.
+// `screen` is a uniform buffer with the width and the height of what is drawn on. This has to be done anew after `Stamp.grow`.
+export function createGroup(device, pipeline, screen, stamp) {
+  const linear = device.createSampler({ magFilter: "linear", minFilter: "linear" });
+  const resources = [{ buffer: screen }, ...stamp.textures.map((texture) => texture.createView()), linear];
+  const entries = resources.map((resource, binding) => ({ binding, resource }));
+  return device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries });
+}
+
+// `quads` is a buffer with what `Atlas::frame` has written.
 export function drawQuads(pass, pipeline, group, quads, count) {
   pass.setPipeline(pipeline);
   pass.setBindGroup(0, group);

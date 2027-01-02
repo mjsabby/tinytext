@@ -10,23 +10,34 @@ This is run by hand when a font or Unicode changes, and never as a part of a bui
 Inter is from https://github.com/rsms/inter, JetBrains Mono from https://github.com/JetBrains/JetBrainsMono, and the two lists from
 https://www.unicode.org/Public/emoji/latest/ and https://www.unicode.org/Public/UCD/latest/ucd/emoji/.
 
-With `--fonts DIR` it also writes the two cuts of Inter that were measured. Inter gets narrower as it gets larger, and a browser has it do so by
-itself. What draws the letters has to use these cuts, or Inter with `opsz` at 14, for them to be as wide as they were measured.
+With `--fonts DIR` it also writes the fonts that were measured, which are what the letters have to be drawn with. They have the characters of the
+tables and no others, each as .ttf and as .woff2:
+
+- Inter, with weights from 400 to 600. Inter gets narrower as it gets larger, and a browser has it do so by itself. This one stays as it is.
+- InterTnum, with only those characters that look different in columns of figures, and looking like that without being told to. Not everything that
+  draws text can be told.
+- JetBrainsMono.
+
+They are under the SIL Open Font License, as the fonts are that they were made from.
 """
 
 import argparse
+import io
 import pathlib
 import re
-import tempfile
 import unicodedata
 
 import uharfbuzz as hb
+from fontTools import subset
+from fontTools.pens.boundsPen import BoundsPen
+from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib import TTFont
 from fontTools.varLib.instancer import instantiateVariableFont
 
 # All widths are in these, whatever the font has.
 UNITS_PER_EM = 2048
 OPTICAL_SIZE = 14
+WEIGHTS = (400, 600)
 NOT_THERE = 0xFFFF
 # Each letter is drawn on its own, so nothing may depend on the ones around it but kerning.
 ALONE = {"calt": False, "clig": False, "liga": False}
@@ -53,16 +64,112 @@ INVENTORY = [
     (0x25A0, 0x25FF), (0x2600, 0x2612), (0x2660, 0x2667), (0x26A0, 0x26A0), (0x2713, 0x2718), (0x2764, 0x2764),
     (0x27E8, 0x27E9), (0x2B06, 0x2B07), (0xFFFD, 0xFFFD),
 ]
+# These are not in the tables. A letter with one of them that is not there as one character is left to what draws it.
+MARKS = range(0x300, 0x370)
+
+# Signs that neither font has, out of some that both have. Without these `☑` and `✔` would be emoji, with colours of their own, and `☐` would be from
+# whatever font the platform finds. Two of them are one in the other.
+SIGNS = {0x2610: "□", 0x2611: "□✓", 0x2612: "□✗", 0x2714: "✓", 0x2716: "✗", 0x2718: "✗"}
+
+
+def saved(font, flavor=None):
+    font.flavor = flavor
+    file = io.BytesIO()
+    font.save(file)
+    return file.getvalue()
+
+
+def reopened(font):
+    """Some of what was changed in a font is only right once it has been written."""
+    return TTFont(io.BytesIO(saved(font)))
+
+
+def with_only(font, chars, features):
+    options = subset.Options()
+    options.layout_features = features
+    options.name_IDs = ["*"]
+    subsetter = subset.Subsetter(options)
+    subsetter.populate(unicodes=chars)
+    subsetter.subset(font)
+    return reopened(font)
+
+
+def add_signs(font):
+    has, glyphs = font.getBestCmap(), font.getGlyphSet()
+
+    def box(name):
+        pen = BoundsPen(glyphs)
+        glyphs[name].draw(pen)
+        return pen.bounds
+
+    for sign, parts in SIGNS.items():
+        if sign in has:
+            continue
+        outer, *inner = [has[ord(part)] for part in parts]
+        name = outer
+        if inner:
+            name, [inner] = f"uni{sign:04X}", inner
+            (left, bottom, right, top), (x, y, end, above) = box(outer), box(inner)
+            scale = 0.62 * min((right - left) / (end - x), (top - bottom) / (above - y))
+            middle = [(left + right) / 2 - (x + end) / 2 * scale, (bottom + top) / 2 - (y + above) / 2 * scale]
+            pen = TTGlyphPen(glyphs)
+            pen.addComponent(outer, (1, 0, 0, 1, 0, 0))
+            pen.addComponent(inner, (scale, 0, 0, scale, *map(round, middle)))
+            font["glyf"][name] = pen.glyph()
+            font["hmtx"][name] = font["hmtx"][outer]
+            if "gvar" in font:
+                # Its parts get bolder by themselves.
+                font["gvar"].variations[name] = []
+                widths = font["HVAR"].table.AdvWidthMap.mapping
+                widths[name] = widths[outer]
+        for table in font["cmap"].tables:
+            if table.isUnicode():
+                table.cmap[sign] = name
+    return reopened(font)
+
+
+def inter_from(path):
+    wanted = [c for first, last in INVENTORY for c in range(first, last + 1)]
+    font = with_only(reopened(TTFont(path)), [*wanted, *MARKS], ["kern", "mark", "tnum"])
+    return add_signs(reopened(instantiateVariableFont(font, {"opsz": OPTICAL_SIZE, "wght": WEIGHTS})))
+
+
+def mono_from(path):
+    wanted = [c for first, last in INVENTORY for c in range(first, last + 1)]
+    return add_signs(with_only(TTFont(path), [*wanted, *MARKS], ["mark"]))
+
+
+def tabular_from(inter):
+    """Inter with nothing but what looks different with `tnum`, and with that in its place."""
+    font, tabular = reopened(inter), {}
+    table = font["GSUB"].table
+    for record in table.FeatureList.FeatureRecord:
+        if record.FeatureTag == "tnum":
+            for index in record.Feature.LookupListIndex:
+                for lookup in table.LookupList.Lookup[index].SubTable:
+                    tabular.update(getattr(lookup, "ExtSubTable", lookup).mapping)
+    chars = {c: tabular[name] for c, name in font.getBestCmap().items() if name in tabular}
+    for table in font["cmap"].tables:
+        if table.isUnicode():
+            table.cmap = dict(chars)
+    for record in font["name"].names:
+        if record.nameID in (1, 3, 4, 16):
+            record.string = record.toUnicode().replace("Inter", "Inter Tnum", 1)
+        elif record.nameID in (6, 25):
+            record.string = record.toUnicode().replace("Inter", "InterTnum", 1)
+    return with_only(font, list(chars), [])
 
 
 class Face:
-    """A font as it is in a file."""
+    """A font, and how it is at a weight."""
 
-    def __init__(self, path):
-        self.font = TTFont(path)
-        assert "glyf" in self.font, f"{path} has no TrueType outlines"
+    def __init__(self, font, weight=None):
+        self.font = font
+        assert "glyf" in self.font, "there are no TrueType outlines"
         self.has = self.font.getBestCmap()
-        self.shaper = hb.Font(hb.Face(hb.Blob.from_file_path(str(path))))
+        self.shaper = hb.Font(hb.Face(saved(font)))
+        if weight:
+            self.shaper.set_variations({"wght": weight})
 
     def units(self, value):
         return round(value * UNITS_PER_EM / self.font["head"].unitsPerEm)
@@ -295,31 +402,34 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for name in ["inter", "mono", "emoji-test", "emoji-data"]:
         parser.add_argument(f"--{name}", type=pathlib.Path, required=True)
-    parser.add_argument("--fonts", type=pathlib.Path, help="where to write the cuts of Inter that were measured")
+    parser.add_argument("--fonts", type=pathlib.Path, help="where to write the fonts that were measured")
     parser.add_argument("--out", type=pathlib.Path, default=here / "crates/tinytext-glyph/src/generated_tables.rs")
     args = parser.parse_args()
 
-    with tempfile.TemporaryDirectory() as temporary:
-        fonts = args.fonts or pathlib.Path(temporary)
-        fonts.mkdir(parents=True, exist_ok=True)
-        inters = []
-        for name, weight in [("Inter-Regular.ttf", 400), ("Inter-SemiBold.ttf", 600)]:
-            cut = instantiateVariableFont(TTFont(args.inter), {"wght": weight, "opsz": OPTICAL_SIZE})
-            cut.flavor = None
-            cut.save(fonts / name)
-            inters.append(Face(fonts / name))
-        mono = Face(args.mono)
-        wanted = [chr(c) for first, last in INVENTORY for c in range(first, last + 1)]
-        # U+00AD is a hyphen in a font, and nothing in a text.
-        chars = [c for c in sorted(wanted) if c != "\xad" and (ord(c) in inters[0].has or ord(c) in mono.has)]
-        assert all((ord(c) in inters[0].has) == (ord(c) in inters[1].has) for c in chars)
+    inter, mono = inter_from(args.inter), mono_from(args.mono)
+    tabular, inters, mono_face = tabular_from(inter), [Face(inter, weight) for weight in WEIGHTS], Face(mono)
+    wanted = [chr(c) for first, last in INVENTORY for c in range(first, last + 1)]
+    # U+00AD is a hyphen in a font, and nothing in a text.
+    chars = [c for c in sorted(wanted) if c != "\xad" and (ord(c) in inters[0].has or ord(c) in mono_face.has)]
+    for weight, face in zip(WEIGHTS, inters):
+        alone = Face(tabular, weight)
+        widths = [alone.units(alone.width(c)) if ord(c) in alone.has else 0 for c in chars]
+        assert widths == face.tabular(chars), "figures are not as wide in a font of their own"
 
-        sequences, version = emoji_sequences(args.emoji_test)
-        properties = emoji_properties(args.emoji_data)
-        nodes, roots = emoji_trie(sequences, properties)
-        # Below these there are signs that will never be an emoji, such as U+2610, a box to be ticked.
-        pictographic = ranges(c for c in properties["Extended_Pictographic"] if c >= FIRST_PICTURE)
-        write(args.out, args, inters, mono, chars, version, nodes, roots, pictographic)
+    sequences, version = emoji_sequences(args.emoji_test)
+    properties = emoji_properties(args.emoji_data)
+    nodes, roots = emoji_trie(sequences, properties)
+    # Below these there are signs that will never be an emoji, such as U+2610, a box to be ticked.
+    pictographic = ranges(c for c in properties["Extended_Pictographic"] if c >= FIRST_PICTURE)
+    write(args.out, args, inters, mono_face, chars, version, nodes, roots, pictographic)
+
+    if args.fonts:
+        args.fonts.mkdir(parents=True, exist_ok=True)
+        for name, font in [("Inter", inter), ("InterTnum", tabular), ("JetBrainsMono", mono)]:
+            for flavor in [None, "woff2"]:
+                path = args.fonts / f"{name}.{flavor or 'ttf'}"
+                path.write_bytes(saved(font, flavor))
+                print(f"{path}: {path.stat().st_size / 1024:.1f} KB")
 
 
 if __name__ == "__main__":

@@ -3,6 +3,9 @@
 use crate::atlas::{Atlas, AtlasKind, BORDER, Found, GlyphBackend, LARGEST_TEXT, RasterMetrics, size_in_atlas};
 use crate::router::{Cluster, FontFace, Style, UNITS_PER_EM, clusters};
 
+/// Up to this size, in pixels, letters are also drawn between pixels.
+const LARGEST_BETWEEN_PIXELS: u16 = 18;
+
 /// Set in [`GlyphQuad::flags`] if the letter is in the picture with colours.
 pub const IS_COLOR: u32 = 1;
 
@@ -44,15 +47,17 @@ impl GlyphQuad {
 pub struct Drawn {
     /// How many quads there are. If that is more than there was room for, the rest is not there: draw again with room for as many.
     pub quads: usize,
-    /// How many letters are not there because all that are seen at once do not fit into the pictures. Larger ones would help.
+    /// How many letters are not there because all that are seen at once do not fit into the pictures, or are more than can be remembered.
+    /// [`Atlas::too_small`] says whether a larger picture would help. If not, `GLYPHS` is too small.
     pub left_out: usize,
 }
 
 impl<const GLYPHS: usize> Atlas<GLYPHS> {
     /// Puts all text of a frame into quads, from the first on. `scale` is how many pixels there are to each unit of a size or a place.
     ///
-    /// `draw` says what there is, and has to say the same if it is called a second time. It is if a picture was full: that one is emptied, and the
-    /// frame begun anew, as letters from before would be somewhere else by now. This happens once at most. What does not fit then is left out.
+    /// `draw` says what there is, and has to say the same if it is called a second time. It is if a picture was full of letters that are not seen any
+    /// more: that one is emptied, and the frame begun anew, as letters from before would be somewhere else by now. This happens once at most. What
+    /// does not fit then is left out, and stays so while the same is drawn. Nothing is thrown away or asked for again until something changes.
     pub fn frame(
         &mut self,
         backend: &mut dyn GlyphBackend,
@@ -60,19 +65,16 @@ impl<const GLYPHS: usize> Atlas<GLYPHS> {
         quads: &mut [GlyphQuad],
         mut draw: impl FnMut(&mut Painter<'_, GLYPHS>),
     ) -> Drawn {
+        self.begin_frame();
         let mut pass = |atlas: &mut Self| {
+            atlas.begin_pass();
             let mut painter =
                 Painter { atlas, backend: &mut *backend, scale, quads: &mut *quads, drawn: Drawn::default() };
             draw(&mut painter);
             painter.drawn
         };
         let drawn = pass(self);
-        if !self.clear_full() {
-            return drawn;
-        }
-        let drawn = pass(self);
-        self.forgive_full();
-        drawn
+        if self.make_room() { pass(self) } else { drawn }
     }
 }
 
@@ -96,7 +98,8 @@ impl<const GLYPHS: usize> Painter<'_, GLYPHS> {
                 continue;
             }
             let drawn_size = size_in_atlas(cluster.face, size);
-            match self.atlas.find(&cluster, drawn_size, self.backend) {
+            let (pen, quarters) = if is_between_pixels(&cluster, drawn_size) { split(pen) } else { (pen, 0) };
+            match self.atlas.find(&cluster, drawn_size, quarters, self.backend) {
                 Found::Drawn(found) => {
                     let quad = place(&cluster, &found, [pen, baseline * self.scale], size, drawn_size);
                     if let Some(to) = self.quads.get_mut(self.drawn.quads) {
@@ -109,6 +112,20 @@ impl<const GLYPHS: usize> Painter<'_, GLYPHS> {
             }
         }
     }
+}
+
+/// Whether a letter is drawn where it is to the quarter of a pixel, and not on the nearest whole one.
+///
+/// Where letters are small, half a pixel more or less between two of them is seen. Boxes and bars have to be on whole ones, as they touch each
+/// other, and there would be a line between them.
+fn is_between_pixels(cluster: &Cluster<'_>, drawn_size: u16) -> bool {
+    drawn_size <= LARGEST_BETWEEN_PIXELS && cluster.face != FontFace::Emoji && !matches!(cluster.glyph, 0x2500..=0x259f)
+}
+
+/// The whole pixel before something, and how many quarters of one it is from there.
+fn split(at: f32) -> (f32, u8) {
+    let quarters = whole(at * 4.0) as i32;
+    ((quarters >> 2) as f32, (quarters & 3) as u8)
 }
 
 /// Where a letter goes that is `size` large, and was drawn with another size into its picture.

@@ -3,10 +3,10 @@
 
 use tinytext_glyph::{
     Atlas, AtlasKind, AtlasSlot, BORDER, Drawn, Font, FontFace, GlyphBackend, GlyphQuad, IS_COLOR, Painter,
-    RasterMetrics, Style,
+    RasterMetrics, Style, UNITS_PER_EM, clusters,
 };
 
-const INTER: Style = Style { font: Font::InterRegular { tnum: false }, size: 16.0, color: 0xff00_00ff };
+const INTER: Style = Style { font: Font::InterRegular { tnum: false }, size: 20.0, color: 0xff00_00ff };
 const COLUMNS: Style = Style { font: Font::InterRegular { tnum: true }, ..INTER };
 
 /// Draws every letter as a box with a colour of its own.
@@ -15,6 +15,8 @@ struct Mock {
     /// Text, and emoji.
     pictures: [Vec<u32>; 2],
     asked: Vec<(FontFace, String, u16)>,
+    /// How far from a whole pixel each of those was asked for.
+    shifts: Vec<f32>,
     /// What it can not draw.
     lacks: &'static str,
     /// How wide and high letters are, as parts of their size.
@@ -29,6 +31,7 @@ impl Mock {
             side,
             pictures: [vec![!0; side * side], vec![!0; side * side]],
             asked: vec![],
+            shifts: vec![],
             lacks: "",
             shape: (0.5, 0.75),
         }
@@ -36,6 +39,20 @@ impl Mock {
 
     fn asked_for(&mut self) -> Vec<String> {
         self.asked.drain(..).map(|(_, text, _)| text).collect()
+    }
+
+    /// Makes a picture larger, with what was in it in the corner.
+    fn grow(&mut self, side: u16) {
+        // Both are of one size here. It does no harm if one of them is larger than it has to be.
+        let (old, new) = (self.side, usize::from(side).max(self.side));
+        for kind in [AtlasKind::MaskR8, AtlasKind::ColorRgba] {
+            let mut larger = vec![!0; new * new];
+            for (from, to) in self.picture(kind).chunks(old).zip(larger.chunks_mut(new)) {
+                to[..old].copy_from_slice(from);
+            }
+            *self.picture(kind) = larger;
+        }
+        self.side = new;
     }
 
     fn picture(&mut self, kind: AtlasKind) -> &mut Vec<u32> {
@@ -67,9 +84,11 @@ impl GlyphBackend for Mock {
         face: FontFace,
         cluster: &str,
         size_px: u16,
+        shift: f32,
         alloc: &mut dyn FnMut(AtlasKind, u16, u16) -> Option<AtlasSlot>,
     ) -> Option<RasterMetrics> {
         self.asked.push((face, cluster.to_owned(), size_px));
+        self.shifts.push(shift);
         if self.lacks.contains(cluster) {
             return None;
         }
@@ -120,9 +139,9 @@ fn a_letter_is_drawn_once_for_each_size_and_face() {
     frame(&mut atlas, &mut mock, |painter| painter.text("ab é", &INTER, 50.0, 90.0));
     assert!(mock.asked.is_empty());
     for (style, wanted) in [
-        (Style { size: 17.0, ..INTER }, 1),
+        (Style { size: 21.0, ..INTER }, 1),
         // This is the same number of pixels.
-        (Style { size: 17.3, ..INTER }, 0),
+        (Style { size: 21.3, ..INTER }, 0),
         (Style { font: Font::InterSemiBold { tnum: false }, ..INTER }, 1),
         // This looks the same in columns.
         (COLUMNS, 0),
@@ -150,10 +169,10 @@ fn letters_are_where_they_were_measured() {
             "A" => -140.0,
             "AV T" => -160.0,
             _ => 0.0,
-        } * 16.0
+        } * 20.0
             / 2048.0;
-        assert_eq!(quad.pos, [(10.0 + INTER.width(before) + kerned).round() + 1.0, 8.0], "after {before:?}");
-        assert_eq!((quad.size, quad.uv_size, quad.color, quad.flags), ([8.0, 12.0], [8, 12], INTER.color, 0));
+        assert_eq!(quad.pos, [(10.0 + INTER.width(before) + kerned).round() + 1.0, 5.0], "after {before:?}");
+        assert_eq!((quad.size, quad.uv_size, quad.color, quad.flags), ([10.0, 15.0], [10, 15], INTER.color, 0));
     }
     // Numbers below each other end at the same place.
     let ends = ["1,111.11", "8,888.88"].map(|number| {
@@ -224,7 +243,7 @@ fn large_text_is_stretched() {
 
 #[test]
 fn a_full_picture_is_emptied_and_the_frame_begun_anew() {
-    // There is room for 9 letters of 10 by 14 pixels.
+    // There is room for 8 letters of 12 by 17 pixels.
     let (mut atlas, mut mock) = (Atlas::<256>::new(48), Mock::new(48));
     frame(&mut atlas, &mut mock, |painter| painter.text("🚀", &INTER, 0.0, 20.0));
     frame(&mut atlas, &mut mock, |painter| painter.text("abcdefgh", &INTER, 0.0, 20.0));
@@ -248,29 +267,155 @@ fn a_full_picture_is_emptied_and_the_frame_begun_anew() {
 }
 
 #[test]
-fn what_never_fits_is_left_out_and_the_frame_ends() {
+fn what_never_fits_is_left_out_and_nothing_is_drawn_again_for_it() {
     let (mut atlas, mut mock) = (Atlas::<256>::new(48), Mock::new(48));
-    let mut calls = 0;
     let text = "abcdefghijklmnopqrstuvwxyz";
-    for generation in 1..4 {
+    for asked in [26, 0, 0] {
+        let mut calls = 0;
         let (drawn, quads) = frame(&mut atlas, &mut mock, |painter| {
             calls += 1;
             painter.text(text, &INTER, 0.0, 20.0);
         });
-        assert_eq!((calls, atlas.generation()), (2 * generation as i32, generation));
-        assert!(drawn.quads > 0 && drawn.left_out > 0 && drawn.quads + drawn.left_out == 26);
-        let letters: Vec<_> = (0..drawn.quads).map(|at| (FontFace::InterRegular, &text[at..=at])).collect();
+        assert_eq!((drawn, calls), (Drawn { quads: 8, left_out: 18 }, 1));
+        assert_eq!((mock.asked_for().len(), atlas.generation()), (asked, 0));
+        let letters: Vec<_> = (0..8).map(|at| (FontFace::InterRegular, &text[at..=at])).collect();
         check(&mut mock, &quads, &letters);
     }
-    // Once there are fewer, all is well again.
-    assert_eq!(
-        frame(&mut atlas, &mut mock, |painter| painter.text("xyz", &INTER, 0.0, 20.0)).0,
-        Drawn { quads: 3, left_out: 0 }
-    );
+    // Something else is seen now.
+    let (drawn, quads) = frame(&mut atlas, &mut mock, |painter| painter.text("xyz", &INTER, 0.0, 20.0));
+    assert_eq!((drawn, atlas.generation()), (Drawn { quads: 3, left_out: 0 }, 1));
+    check(&mut mock, &quads, &["x", "y", "z"].map(|letter| (FontFace::InterRegular, letter)));
 }
 
 #[test]
-fn too_many_letters_to_remember_are_no_trouble_either() {
+fn a_picture_grows_and_all_letters_stay_where_they_are() {
+    let (mut atlas, mut mock) = (Atlas::<256>::new(48), Mock::new(48));
+    let text = "abcdefghijklmnopqrstuvwxyz";
+    let draw = |painter: &mut Painter<'_, 256>| painter.text(text, &INTER, 0.0, 20.0);
+    let (mut drawn, before) = frame(&mut atlas, &mut mock, draw);
+    let mut quads = before.clone();
+    mock.asked.clear();
+    let mut sides = vec![];
+    while let Some((kind, side)) = atlas.too_small(100) {
+        mock.grow(side);
+        atlas.grow(kind, side);
+        sides.push((kind, side, atlas.side(kind)));
+        (drawn, quads) = frame(&mut atlas, &mut mock, draw);
+    }
+    // There would have been no room for two more at 96, so it was as large as it may be before all was well.
+    assert_eq!(sides, [(AtlasKind::MaskR8, 96, 96)]);
+    assert_eq!(
+        (drawn, atlas.generation(), atlas.side(AtlasKind::ColorRgba)),
+        (Drawn { quads: 26, left_out: 0 }, 0, 48)
+    );
+    assert_eq!(quads[..8], before);
+    assert_eq!(mock.asked_for(), text[8..].chars().map(String::from).collect::<Vec<_>>());
+    check(&mut mock, &quads, &(0..26).map(|at| (FontFace::InterRegular, &text[at..=at])).collect::<Vec<_>>());
+
+    // It is no larger than that, and nothing more comes of it.
+    let many: String = ('a'..='z').chain('A'..='Z').collect();
+    for _ in 0..3 {
+        frame(&mut atlas, &mut mock, |painter| painter.text(&many, &INTER, 0.0, 20.0));
+    }
+    assert_eq!((atlas.too_small(200), atlas.too_small(96)), (Some((AtlasKind::MaskR8, 192)), None));
+    // What is larger than a whole picture needs a larger one as well, and empties none.
+    let large = Style { size: 200.0, ..INTER };
+    let mut atlas = Atlas::<256>::new(64);
+    let mut mock = Mock::new(64);
+    frame(&mut atlas, &mut mock, |painter| painter.text("abc", &INTER, 0.0, 20.0));
+    for side in [128, 256] {
+        let (drawn, _) = frame(&mut atlas, &mut mock, |painter| painter.text("a", &large, 0.0, 200.0));
+        assert_eq!((drawn.left_out, atlas.generation()), (1, 0));
+        assert_eq!(atlas.too_small(4096), Some((AtlasKind::MaskR8, side)));
+        mock.grow(side);
+        atlas.grow(AtlasKind::MaskR8, side);
+    }
+    assert_eq!(frame(&mut atlas, &mut mock, |painter| painter.text("a", &large, 0.0, 200.0)).0.quads, 1);
+}
+
+/// A letter of its own for each number.
+fn letter(number: usize) -> char {
+    char::from_u32(0x4e00 + number as u32).unwrap_or_default()
+}
+
+#[test]
+fn more_is_seen_than_fits_and_scrolling_costs_little() {
+    // There is room for 84 letters, and 100 are seen, of which one is another in each frame.
+    let (mut atlas, mut mock) = (Atlas::<1024>::new(150), Mock::new(150));
+    let mut fewest = usize::MAX;
+    for first in 0..600 {
+        let text: String = (first..first + 100).map(letter).collect();
+        let (drawn, _) = frame(&mut atlas, &mut mock, |painter| painter.text(&text, &INTER, 0.0, 20.0));
+        fewest = fewest.min(drawn.quads);
+    }
+    // If a letter was all that it took to empty the picture, it would be 60,000.
+    let (asked, emptied) = (mock.asked.len(), atlas.generation());
+    assert!(asked < 600 * 8 && emptied < 30, "{asked} letters were drawn, and the picture emptied {emptied} times");
+    assert!(fewest >= 60, "only {fewest} letters were there");
+}
+
+/// Draws whatever it may be as often as it says, and checks that drawing the same again costs nothing. Says how often there was something left out
+/// because of the pictures, and how often because of what can be remembered.
+fn check_what_stays_the_same<const N: usize>(times: usize) -> [usize; 2] {
+    let (mut dice, mut left_out) = (5_u64, [0, 0]);
+    let mut roll = |below: usize| {
+        dice ^= dice << 13;
+        dice ^= dice >> 7;
+        dice ^= dice << 17;
+        (dice % below as u64) as usize
+    };
+    for side in [40, 100, 180, 400] {
+        let (mut atlas, mut mock) = (Atlas::<N>::new(side), Mock::new(side));
+        for _ in 0..150 {
+            let (from, letters, size) = (roll(900), 1 + roll(260), [12.0, 20.0, 31.0][roll(3)]);
+            let text: String = (0..letters).map(|_| letter(from + roll(letters))).chain(['🚀', 'é', 'a']).collect();
+            let (style, calls) = (Style { size, ..INTER }, std::cell::Cell::new(0));
+            let draw = |painter: &mut Painter<'_, N>| {
+                calls.set(calls.get() + 1);
+                painter.text(&text, &style, 3.3, 20.0);
+            };
+            let mut before = frame(&mut atlas, &mut mock, draw);
+            for _ in 1..times {
+                before = frame(&mut atlas, &mut mock, draw);
+            }
+            let (left, generation) = (before.0.left_out, atlas.generation());
+            mock.asked.clear();
+            calls.set(0);
+            assert_eq!(frame(&mut atlas, &mut mock, draw), before);
+            assert_eq!((calls.get(), mock.asked.len(), atlas.generation()), (1, 0, generation));
+            left_out[usize::from(atlas.too_small(u16::MAX).is_none())] += usize::from(left > 0);
+        }
+    }
+    left_out
+}
+
+/// Whatever is on the screen, and however little fits.
+#[test]
+fn a_frame_that_stays_the_same_is_drawn_from_what_is_there() {
+    let [small, crowded] = check_what_stays_the_same::<2048>(1);
+    assert!(small > 100 && crowded == 0, "{small} and {crowded}");
+    // If all there is is too small, it takes one more frame.
+    let [small, crowded] = check_what_stays_the_same::<128>(2);
+    assert!(small > 100 && crowded > 50, "{small} and {crowded}");
+}
+
+#[test]
+fn a_crowded_memory_empties_no_picture() {
+    // There is room for hundreds of letters in the picture, and for 64 in what is remembered.
+    let (mut atlas, mut mock) = (Atlas::<64>::new(1024), Mock::new(1024));
+    for first in (0..1_500).step_by(5) {
+        let text: String = (first..first + 32).map(letter).collect();
+        let (drawn, quads) = frame(&mut atlas, &mut mock, |painter| painter.text(&text, &INTER, 0.0, 20.0));
+        assert_eq!(drawn, Drawn { quads: 32, left_out: 0 });
+        let letters: Vec<_> =
+            text.char_indices().map(|(at, c)| (FontFace::InterRegular, &text[at..at + c.len_utf8()])).collect();
+        check(&mut mock, &quads, &letters);
+    }
+    assert_eq!(atlas.generation(), 0);
+    // Each was drawn once, as all that is still seen is remembered.
+    assert_eq!(mock.asked.len(), 1_495 + 32);
+
+    // More than that at a time is too much, and a larger picture does not help.
     let (mut atlas, mut mock) = (Atlas::<8>::new(512), Mock::new(512));
     for text in ["abcdef", "ghijkl", "mnopqr"] {
         let (drawn, quads) = frame(&mut atlas, &mut mock, |painter| painter.text(text, &INTER, 0.0, 20.0));
@@ -278,11 +423,76 @@ fn too_many_letters_to_remember_are_no_trouble_either() {
         let letters: Vec<_> = (0..6).map(|at| (FontFace::InterRegular, &text[at..=at])).collect();
         check(&mut mock, &quads, &letters);
     }
-    assert_eq!(frame(&mut atlas, &mut mock, |painter| painter.text("abcdefghij", &INTER, 0.0, 20.0)).0.left_out, 2);
+    for _ in 0..3 {
+        let (drawn, _) = frame(&mut atlas, &mut mock, |painter| painter.text("abcdefghij", &INTER, 0.0, 20.0));
+        assert_eq!((drawn.left_out, atlas.too_small(4096)), (2, None));
+    }
     assert_eq!(
         frame(&mut Atlas::<0>::new(512), &mut mock, |painter| painter.text("ab", &INTER, 0.0, 20.0)).0.left_out,
         2
     );
+}
+
+#[test]
+fn what_no_font_has_is_kept_apart() {
+    let (mut atlas, mut mock) = (Atlas::<256>::new(512), Mock::new(512));
+    let text = "ℝℂ漢字Ж\u{e000}\u{e001}x\u{301}x\u{302}";
+    for asked in [9, 0] {
+        let (_, quads) = frame(&mut atlas, &mut mock, |painter| painter.text(text, &INTER, 0.0, 20.0));
+        let letters = ["ℝ", "ℂ", "漢", "字", "Ж", "\u{e000}", "\u{e001}", "x\u{301}", "x\u{302}"];
+        check(&mut mock, &quads, &letters.map(|letter| (FontFace::InterRegular, letter)));
+        assert_eq!(mock.asked_for().len(), asked);
+    }
+}
+
+#[test]
+fn small_letters_are_drawn_between_pixels() {
+    // Each of them once, so that they are asked for in the order of the quads.
+    let text = "The quickbrownfxjmpsvlazydg";
+    for (size, farthest) in [(9.0, 0.126), (11.0, 0.126), (13.3, 0.126), (18.4, 0.126), (19.0, 0.501)] {
+        for x in [0.0, 7.1, -30.6] {
+            let (mut atlas, mut mock) = (Atlas::<256>::new(512), Mock::new(512));
+            let style = Style { size, ..INTER };
+            let (_, quads) = frame(&mut atlas, &mut mock, |painter| painter.text(text, &style, x, 20.0));
+            let pens = clusters(text, style.font).scan(0, |pen, cluster| {
+                *pen += cluster.advance;
+                Some((cluster.is_blank, x + (*pen - cluster.advance) as f32 * size / UNITS_PER_EM))
+            });
+            let pens: Vec<f32> = pens.filter(|pen| !pen.0).map(|pen| pen.1).collect();
+            assert_eq!((quads.len(), mock.shifts.len()), (pens.len(), pens.len()));
+            for ((quad, shift), pen) in quads.iter().zip(&mock.shifts).zip(pens) {
+                assert!((quad.pos[0] - 1.0 + shift - pen).abs() < farthest, "{size}: {quad:?} and {shift} for {pen}");
+                assert_eq!(quad.pos, quad.pos.map(f32::round));
+            }
+            assert_eq!(size > 18.5, mock.shifts.iter().all(|shift| *shift == 0.0));
+        }
+    }
+    // Boxes touch each other, and emoji are stretched as it is.
+    let (mut atlas, mut mock) = (Atlas::<256>::new(512), Mock::new(512));
+    let code = Style { font: Font::MonoRegular, size: 13.0, ..INTER };
+    frame(&mut atlas, &mut mock, |painter| painter.text("┌──┬▃█🚀─┐", &code, 0.3, 20.0));
+    assert!(mock.shifts.iter().all(|shift| *shift == 0.0) && mock.asked.len() == 7);
+    // There are four of each at most.
+    mock.asked.clear();
+    frame(&mut atlas, &mut mock, |painter| painter.text(&"n".repeat(500), &Style { size: 11.0, ..INTER }, 0.0, 20.0));
+    assert_eq!(mock.asked.len(), 4);
+}
+
+#[test]
+fn long_lines_end_where_they_were_measured() {
+    let (mut atlas, mut mock) = (Atlas::<1024>::new(512), Mock::new(512));
+    let text = "AAPL 1,111.11 Type, AWAY “To” fi café 7,904.84% ".repeat(20);
+    for (size, scale) in [(11.0, 1.0), (12.5, 1.0), (14.0, 1.5), (16.0, 2.0)] {
+        for font in [INTER.font, COLUMNS.font, Font::MonoRegular] {
+            let (style, mut quads) = (Style { font, size, ..INTER }, vec![GlyphQuad::default(); 2_000]);
+            mock.shifts.clear();
+            let drawn = atlas.frame(&mut mock, scale, &mut quads, |painter| painter.text(&text, &style, 5.0, 20.0));
+            // The last one is a `%`, and then there is a space.
+            let wanted = (5.0 + style.width(&text) - style.width("% ")) * scale;
+            let last = quads[drawn.quads - 1].pos[0] - 1.0;
+            assert!((last - wanted).abs() < 1.0, "{size} x {scale}: {last} and not {wanted}");
+        }
+    }
 }
 
 #[test]
@@ -302,7 +512,8 @@ fn what_cannot_be_drawn_is_asked_for_once() {
     let large = Style { size: 200.0, ..INTER };
     mock.asked.clear();
     for _ in 0..3 {
-        assert_eq!(frame(&mut atlas, &mut mock, |painter| painter.text("a", &large, 0.0, 20.0)).0, Drawn::default());
+        let (drawn, _) = frame(&mut atlas, &mut mock, |painter| painter.text("a", &large, 0.0, 20.0));
+        assert_eq!(drawn, Drawn { quads: 0, left_out: 1 });
     }
     assert_eq!((mock.asked.len(), atlas.generation()), (1, 0));
 }
@@ -311,8 +522,8 @@ fn what_cannot_be_drawn_is_asked_for_once() {
 fn quads_there_is_no_room_for_are_counted() {
     let (mut atlas, mut mock, mut quads) = (Atlas::<256>::new(512), Mock::new(512), [GlyphQuad::default(); 3]);
     let drawn = atlas.frame(&mut mock, 2.0, &mut quads, |painter| painter.text("hello", &INTER, 1.0, 20.0));
-    assert_eq!((drawn.quads, quads[0].size, quads[0].pos), (5, [16.0, 24.0], [3.0, 16.0]));
-    assert!(mock.asked.iter().all(|asked| asked.2 == 32));
+    assert_eq!((drawn.quads, quads[0].size, quads[0].pos), (5, [20.0, 30.0], [3.0, 10.0]));
+    assert!(mock.asked.iter().all(|asked| asked.2 == 40));
 }
 
 #[test]

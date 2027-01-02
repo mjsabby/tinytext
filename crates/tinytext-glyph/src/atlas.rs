@@ -11,9 +11,10 @@ const EMOJI_SIZES: [u16; 4] = [32, 64, 128, 256];
 
 /// The heights of shelves are multiples of this, so that letters of about the same height are on the same shelf.
 const STEP: u16 = 4;
-const SHELVES: usize = 128;
+/// As many as it takes to fill 4096 pixels with the text of a dense screen.
+const SHELVES: usize = 256;
 
-/// How far from where it should be something can be.
+/// How far from either place where it should be something can be.
 const REACH: usize = 32;
 
 /// One of the two pictures.
@@ -45,7 +46,8 @@ pub struct AtlasSlot {
 pub struct RasterMetrics {
     /// What `alloc` gave.
     pub slot: AtlasSlot,
-    /// How far right of the pen the letter begins, without its border. Emoji are put in the middle of their room, whatever this is.
+    /// How far right of the pen the letter begins, without its border and with its `shift`. Emoji are put in the middle of their room, whatever
+    /// this is.
     pub bearing_x: i16,
     /// How far above the baseline the letter begins, without its border.
     pub bearing_y: i16,
@@ -62,12 +64,16 @@ pub trait GlyphBackend {
     /// If you can not draw the letter, give back nothing without having asked. You are not asked for it again until
     /// [`Atlas::forget_missing`].
     ///
+    /// `shift` is how far right of a whole pixel the letter begins: 0, 0.25, 0.5 or 0.75. Draw it there, and count that in when you find out which
+    /// pixels it takes. It is for small letters, which would be too close to one neighbour and too far from the other on whole pixels.
+    ///
     /// What is written has to be there before the quads are drawn, and in the order in which it was written.
     fn rasterize_into_atlas(
         &mut self,
         face: FontFace,
         cluster: &str,
         size_px: u16,
+        shift: f32,
         alloc: &mut dyn FnMut(AtlasKind, u16, u16) -> Option<AtlasSlot>,
     ) -> Option<RasterMetrics>;
 }
@@ -91,27 +97,93 @@ struct Shelf {
 
 /// What is where in one picture.
 struct Sheet {
+    /// How many pixels wide and high it is.
+    side: u16,
     shelves: [Shelf; SHELVES],
     count: usize,
     /// Below the last shelf.
     bottom: u16,
     /// Another number whenever everything in it is thrown away.
     age: u32,
-    /// Whether there was no room for something.
-    is_full: bool,
+    /// Another number whenever there may be room for what there was none for.
+    room_age: u32,
+    /// How many pixels are taken, by whatever it is.
+    taken: u32,
+    /// How many of them are for what has been asked for since [`Sheet::begin`].
+    seen: u32,
+    /// How many more it would take for what there was no room for.
+    lacking: u32,
+    /// Whether what is on the screen takes all of it, or nearly so.
+    is_small: bool,
 }
 
 impl Sheet {
-    const fn new() -> Self {
-        Self { shelves: [Shelf { y: 0, height: 0, end: 0 }; SHELVES], count: 0, bottom: 0, age: 0, is_full: false }
+    const fn new(side: u16) -> Self {
+        Self {
+            side,
+            shelves: [Shelf { y: 0, height: 0, end: 0 }; SHELVES],
+            count: 0,
+            bottom: 0,
+            age: 0,
+            room_age: 0,
+            taken: 0,
+            seen: 0,
+            lacking: 0,
+            is_small: false,
+        }
     }
 
     fn clear(&mut self) {
-        (self.count, self.bottom, self.age, self.is_full) = (0, 0, self.age.wrapping_add(1), false);
+        (self.count, self.bottom, self.taken) = (0, 0, 0);
+        (self.age, self.room_age) = (self.age.wrapping_add(1), self.room_age.wrapping_add(1));
+        self.begin();
     }
 
-    /// Finds room in a picture that is so many pixels wide and high.
-    fn place(&mut self, side: u16, w: u16, h: u16) -> Option<(u16, u16)> {
+    /// Nothing has been asked for yet.
+    fn begin(&mut self) {
+        (self.seen, self.lacking) = (0, 0);
+    }
+
+    fn grow(&mut self, side: u16) {
+        (self.side, self.room_age, self.is_small) = (self.side.max(side), self.room_age.wrapping_add(1), false);
+        self.begin();
+    }
+
+    /// There is no room for something.
+    fn lack(&mut self, w: u16, h: u16) {
+        if w.max(h) > self.side {
+            // However empty it is.
+            self.is_small = true;
+        } else {
+            self.lacking = self.lacking.saturating_add(area(w, h));
+        }
+    }
+
+    /// Throws everything away if there was no room for something and that is of help. Says whether it did.
+    ///
+    /// It is if what nobody asked for takes as much as is lacking. If that is not enough, it still is if it is a good part of the picture, as
+    /// there is something else on the screen then. What it must never do is to throw the same letters away in each frame, only to draw them again:
+    /// afterwards there is nothing that nobody asked for, and it does nothing until there is.
+    fn make_room(&mut self) -> bool {
+        if self.lacking == 0 {
+            return false;
+        }
+        let unseen = self.taken.saturating_sub(self.seen);
+        // It would be full again before long.
+        self.is_small |= self.seen.saturating_add(self.lacking) > self.taken.saturating_sub(self.taken / 4);
+        let helps = self.lacking <= unseen || unseen > self.taken / 4;
+        if helps {
+            self.clear();
+        }
+        helps
+    }
+
+    /// Finds room for something that is so many pixels wide and high.
+    fn place(&mut self, w: u16, h: u16) -> Option<(u16, u16)> {
+        let side = self.side;
+        if w > side {
+            return None;
+        }
         let fits = |shelf: &&mut Shelf| shelf.height >= h && side.saturating_sub(shelf.end) >= w;
         let best = self.shelves.iter_mut().take(self.count).filter(fits).min_by_key(|shelf| shelf.height);
         let height = h.checked_next_multiple_of(STEP).unwrap_or(h).min(side.saturating_sub(self.bottom));
@@ -122,13 +194,28 @@ impl Sheet {
         {
             let x = shelf.end;
             shelf.end = x.saturating_add(w);
+            self.taken = self.taken.saturating_add(area(w, h));
             return Some((x, shelf.y));
         }
         let shelf = self.shelves.get_mut(self.count).filter(|_| can_add)?;
         *shelf = Shelf { y: self.bottom, height, end: w };
         (self.count, self.bottom) = (self.count.saturating_add(1), self.bottom.saturating_add(height));
+        self.taken = self.taken.saturating_add(area(w, h));
         Some((0, shelf.y))
     }
+}
+
+fn area(w: u16, h: u16) -> u32 {
+    u32::from(w).saturating_mul(h.into())
+}
+
+/// What is known of a letter.
+#[derive(Clone, Copy)]
+enum Known {
+    Drawn(RasterMetrics),
+    Missing,
+    /// There was no room for it, and how much it takes.
+    NoRoom(AtlasKind, u16, u16),
 }
 
 /// What is known of a letter at a size.
@@ -136,10 +223,14 @@ impl Sheet {
 struct Entry {
     /// Nothing else has this number. It is 0 if there is nothing here.
     key: u64,
-    /// How old the picture was, or [`Atlas::missing_age`] for what can not be drawn. If that is older by now, there is nothing here either.
+    /// What [`Atlas::age_of`] was. If that is another number by now, there is nothing here either.
     age: u32,
-    found: Option<RasterMetrics>,
+    /// When it was asked for last. See [`Atlas::pass`].
+    seen: u32,
+    known: Known,
 }
+
+const _: () = assert!(size_of::<Entry>() == 32);
 
 /// What came of looking for a letter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,36 +242,43 @@ pub(crate) enum Found {
 
 /// Knows what is where in the two pictures. The pictures themselves are kept by whatever draws them.
 ///
-/// It remembers up to `GLYPHS` letters, where a letter counts once for each size and face. Twice as many as you have at a time is a good
-/// number, and it takes about 32 bytes for each. It needs no allocator, and can be a `static`.
+/// It remembers up to `GLYPHS` letters, and takes 32 bytes for each. It needs no allocator, and can be a `static`.
+///
+/// A letter counts once for each face and size, and up to four times if it is 18 pixels high or less, as it is drawn at up to four places between
+/// two pixels. A screen full of tables has one or two thousand of those, and twice as many is a good number. If there are more than it can remember,
+/// those that were not seen for longest give way, and the pictures stay as they are.
 ///
 /// When a picture is full, all of it is thrown away, but nothing of the other one. See [`Atlas::frame`].
 pub struct Atlas<const GLYPHS: usize> {
-    side: u16,
     mask: Sheet,
     color: Sheet,
     missing_age: u32,
     generation: u64,
+    /// Another number each time that a frame is gone through.
+    pass: u32,
     entries: [Entry; GLYPHS],
 }
 
 impl<const GLYPHS: usize> Atlas<GLYPHS> {
     /// Two empty pictures, each so many pixels wide and high.
     pub const fn new(side: u16) -> Self {
-        let nothing = Entry { key: 0, age: 0, found: None };
+        let nothing = Entry { key: 0, age: 0, seen: 0, known: Known::Missing };
         Self {
-            side,
-            mask: Sheet::new(),
-            color: Sheet::new(),
+            mask: Sheet::new(side),
+            color: Sheet::new(side),
             missing_age: 0,
             generation: 0,
+            pass: 1,
             entries: [nothing; GLYPHS],
         }
     }
 
-    /// How many pixels wide and high each picture is.
-    pub fn side(&self) -> u16 {
-        self.side
+    /// How many pixels wide and high a picture is.
+    pub fn side(&self, kind: AtlasKind) -> u16 {
+        match kind {
+            AtlasKind::MaskR8 => self.mask.side,
+            AtlasKind::ColorRgba => self.color.side,
+        }
     }
 
     /// Another number whenever letters are no longer where they were. Quads from before that are of no use then.
@@ -201,19 +299,56 @@ impl<const GLYPHS: usize> Atlas<GLYPHS> {
         self.missing_age = self.missing_age.wrapping_add(1);
     }
 
-    /// Throws those pictures away that had no room for something. Says whether there are any.
-    pub(crate) fn clear_full(&mut self) -> bool {
-        let full = [&mut self.mask, &mut self.color].into_iter().filter(|sheet| sheet.is_full);
-        let cleared = full.map(Sheet::clear).count();
-        if cleared > 0 {
-            self.generation = self.generation.wrapping_add(1);
-        }
-        cleared > 0
+    /// Which picture was too small for the last frame, and how large it should be: twice as large as it is, but no larger than `limit`.
+    ///
+    /// Something was left out then, or would be before long. Nothing comes of this if there is no such picture, or if it is as large as `limit`
+    /// already. What to do about it is to make the picture larger, and to draw the frame again:
+    ///
+    /// ```
+    /// # use tinytext_glyph::{Atlas, AtlasKind, Drawn};
+    /// # fn frame(atlas: &mut Atlas<256>) -> Drawn { Drawn::default() }
+    /// # fn make_larger(kind: AtlasKind, side: u16) {}
+    /// # let mut atlas = Atlas::<256>::new(1024);
+    /// let mut drawn = frame(&mut atlas);
+    /// while let Some((kind, side)) = atlas.too_small(4096) {
+    ///     make_larger(kind, side); // A new picture, with the old one in its top-left corner.
+    ///     atlas.grow(kind, side);
+    ///     drawn = frame(&mut atlas);
+    /// }
+    /// ```
+    pub fn too_small(&self, limit: u16) -> Option<(AtlasKind, u16)> {
+        let sheets = [(AtlasKind::MaskR8, &self.mask), (AtlasKind::ColorRgba, &self.color)];
+        let small = |(_, sheet): &(AtlasKind, &Sheet)| (sheet.is_small || sheet.lacking > 0) && sheet.side < limit;
+        sheets.into_iter().find(small).map(|(kind, sheet)| (kind, sheet.side.max(1).saturating_mul(2).min(limit)))
     }
 
-    /// Forgets that there was no room.
-    pub(crate) fn forgive_full(&mut self) {
-        (self.mask.is_full, self.color.is_full) = (false, false);
+    /// Says that a picture is larger now. It never gets smaller.
+    ///
+    /// All letters are where they were, and so are the quads that show them. So copy what is in the old picture to the same place in the new one,
+    /// or call [`Atlas::clear`] as well if you can not. What is right of it and below has not been written yet.
+    pub fn grow(&mut self, kind: AtlasKind, side: u16) {
+        self.sheet(kind).grow(side);
+    }
+
+    /// A frame begins. What was too small for the last one may do for this one.
+    pub(crate) fn begin_frame(&mut self) {
+        (self.mask.is_small, self.color.is_small) = (false, false);
+    }
+
+    /// Nothing has been asked for yet.
+    pub(crate) fn begin_pass(&mut self) {
+        self.mask.begin();
+        self.color.begin();
+        self.pass = self.pass.wrapping_add(1);
+    }
+
+    /// Throws those pictures away that had no room for something, if that is of help. Says whether there are any, and the pass has to be done anew.
+    pub(crate) fn make_room(&mut self) -> bool {
+        let made = [&mut self.mask, &mut self.color].map(Sheet::make_room).contains(&true);
+        if made {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        made
     }
 
     fn sheet(&mut self, kind: AtlasKind) -> &mut Sheet {
@@ -223,63 +358,115 @@ impl<const GLYPHS: usize> Atlas<GLYPHS> {
         }
     }
 
-    fn is_current(&self, entry: &Entry) -> bool {
-        let age = match entry.found.map(|found| found.slot.kind) {
-            Some(AtlasKind::MaskR8) => self.mask.age,
-            Some(AtlasKind::ColorRgba) => self.color.age,
-            None => self.missing_age,
-        };
-        entry.key != 0 && entry.age == age
+    /// Until this is another number, what is known is right.
+    fn age_of(&self, known: Known) -> u32 {
+        match known {
+            Known::Drawn(RasterMetrics { slot: AtlasSlot { kind: AtlasKind::MaskR8, .. }, .. }) => self.mask.age,
+            Known::Drawn(_) => self.color.age,
+            Known::NoRoom(AtlasKind::MaskR8, ..) => self.mask.room_age,
+            Known::NoRoom(..) => self.color.room_age,
+            Known::Missing => self.missing_age,
+        }
     }
 
     /// Where a letter is in the pictures. If it is in neither, it is drawn.
-    pub(crate) fn find(&mut self, cluster: &Cluster<'_>, size: u16, backend: &mut dyn GlyphBackend) -> Found {
-        let key = u64::from(cluster.glyph) << 32 | u64::from(size) << 8 | cluster.face as u64;
-        let mut free = None;
+    pub(crate) fn find(
+        &mut self,
+        cluster: &Cluster<'_>,
+        size: u16,
+        quarters: u8,
+        backend: &mut dyn GlyphBackend,
+    ) -> Found {
+        let key = u64::from(cluster.glyph) << 32
+            | u64::from(size) << 8
+            | u64::from(quarters & 3) << 4
+            | u64::from(cluster.face as u8);
         for at in places::<GLYPHS>(key) {
-            let Some(entry) = self.entries.get(at) else { break };
-            if !self.is_current(entry) {
-                free = free.or(Some(at));
-                if entry.key == 0 {
-                    break;
+            match self.entries.get(at) {
+                Some(&Entry { key: other, age, seen, known }) if other == key && age == self.age_of(known) => {
+                    return self.ask(at, seen, known);
                 }
-            } else if entry.key == key {
-                return entry.found.map_or(Found::Missing, Found::Drawn);
+                Some(entry) if entry.key != 0 => {}
+                _ => break,
             }
         }
-        let Some(free) = free else {
-            // There is room in the pictures, but not for knowing what is in them.
-            (self.mask.is_full, self.color.is_full) = (true, true);
-            return Found::NoRoom;
-        };
-        let (side, mut failed_kind) = (self.side, None);
-        let found = backend.rasterize_into_atlas(cluster.face, cluster.text, size, &mut |kind, w, h| {
-            let border = BORDER.saturating_mul(2);
-            let (w, h) = (w.checked_add(border)?, h.checked_add(border)?);
-            if w > side || h > side {
-                // There never will be room for this, so it is as if it could not be drawn.
-                return None;
+        // All have been asked for in this pass if there is nothing. The same ones will be in the next, so nobody changes places.
+        let Some(at) = self.place_for(key) else { return Found::NoRoom };
+        let mut lacking = None;
+        let found = backend.rasterize_into_atlas(
+            cluster.face,
+            cluster.text,
+            size,
+            f32::from(quarters & 3) / 4.0,
+            &mut |kind, w, h| {
+                let border = BORDER.saturating_mul(2);
+                let (w, h) = (w.saturating_add(border), h.saturating_add(border));
+                let place = self.sheet(kind).place(w, h);
+                lacking = if place.is_none() { Some(Known::NoRoom(kind, w, h)) } else { lacking };
+                place.map(|(x, y)| AtlasSlot { kind, x, y, w, h })
+            },
+        );
+        let known = found.map_or(lacking.unwrap_or(Known::Missing), Known::Drawn);
+        let (age, seen) = (self.age_of(known), self.pass.wrapping_sub(2));
+        if let Some(entry) = self.entries.get_mut(at) {
+            *entry = Entry { key, age, seen, known };
+        }
+        self.ask(at, seen, known)
+    }
+
+    /// Where a letter that is not there can be remembered.
+    fn place_for(&self, key: u64) -> Option<usize> {
+        let (mut old, mut recent) = (None, None);
+        for at in places::<GLYPHS>(key) {
+            let entry = self.entries.get(at)?;
+            if entry.key == 0 || entry.age != self.age_of(entry.known) {
+                return Some(at);
             }
-            let at = self.sheet(kind).place(side, w, h);
-            failed_kind = if at.is_none() { Some(kind) } else { failed_kind };
-            at.map(|(x, y)| AtlasSlot { kind, x, y, w, h })
-        });
-        if let (None, Some(kind)) = (found, failed_kind) {
-            self.sheet(kind).is_full = true;
-            return Found::NoRoom;
+            if entry.seen != self.pass {
+                // What was seen in the frame before is likely to be asked for again in this one, and gives way last.
+                let spare = if entry.seen == self.pass.wrapping_sub(1) { &mut recent } else { &mut old };
+                *spare = spare.or(Some(at));
+            }
         }
-        let age = found.map_or(self.missing_age, |found| self.sheet(found.slot.kind).age);
-        if let Some(entry) = self.entries.get_mut(free) {
-            *entry = Entry { key, age, found };
+        old.or(recent)
+    }
+
+    /// What is known of a letter that is asked for.
+    #[inline]
+    fn ask(&mut self, at: usize, seen: u32, known: Known) -> Found {
+        if seen != self.pass {
+            self.ask_first(at, known);
         }
-        found.map_or(Found::Missing, Found::Drawn)
+        match known {
+            Known::Drawn(found) => Found::Drawn(found),
+            Known::Missing => Found::Missing,
+            Known::NoRoom(..) => Found::NoRoom,
+        }
+    }
+
+    /// Counts a letter in, once in each pass.
+    fn ask_first(&mut self, at: usize, known: Known) {
+        if let Some(entry) = self.entries.get_mut(at) {
+            entry.seen = self.pass;
+        }
+        match known {
+            Known::Drawn(RasterMetrics { slot, .. }) => {
+                let sheet = self.sheet(slot.kind);
+                sheet.seen = sheet.seen.saturating_add(area(slot.w, slot.h));
+            }
+            Known::NoRoom(kind, w, h) => self.sheet(kind).lack(w, h),
+            Known::Missing => {}
+        }
     }
 }
 
-/// Where something may be among so many.
+/// Where something may be among so many: next to one place, or next to another if that is too crowded.
 fn places<const GLYPHS: usize>(key: u64) -> impl Iterator<Item = usize> {
-    let first = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize;
-    (0..REACH.min(GLYPHS)).filter_map(move |step| first.wrapping_add(step).checked_rem(GLYPHS))
+    let near = move |factor: u64| {
+        let first = (key.wrapping_mul(factor) >> 32) as usize;
+        (0..REACH.min(GLYPHS)).filter_map(move |step| first.wrapping_add(step).checked_rem(GLYPHS))
+    };
+    near(0x9e37_79b9_7f4a_7c15).chain(near(0xc2b2_ae3d_27d4_eb4f))
 }
 
 #[cfg(test)]
@@ -296,7 +483,7 @@ mod tests {
 
     #[test]
     fn nothing_is_on_top_of_anything_else() {
-        let (mut sheet, mut dice, mut taken) = (Sheet::new(), 7_u64, vec![false; 256 * 256]);
+        let (mut sheet, mut dice, mut taken) = (Sheet::new(256), 7_u64, vec![false; 256 * 256]);
         let mut roll = |below: u64| {
             dice ^= dice << 13;
             dice ^= dice >> 7;
@@ -306,7 +493,7 @@ mod tests {
         let (mut placed, mut area) = (0, 0);
         loop {
             let (w, h) = (3 + roll(20), 3 + roll(24));
-            let Some((x, y)) = sheet.place(256, w, h) else { break };
+            let Some((x, y)) = sheet.place(w, h) else { break };
             assert!(x + w <= 256 && y + h <= 256);
             for at in (y..y + h).flat_map(|y| (x..x + w).map(move |x| usize::from(y) * 256 + usize::from(x))) {
                 assert!(!std::mem::replace(&mut taken[at], true));
@@ -315,7 +502,7 @@ mod tests {
         }
         assert!(placed > 200 && area > 256 * 256 * 6 / 10, "{placed} letters take {area}");
         sheet.clear();
-        assert_eq!(sheet.place(256, 256, 256), Some((0, 0)));
-        assert_eq!(sheet.place(256, 1, 1), None);
+        assert_eq!(sheet.place(256, 256), Some((0, 0)));
+        assert_eq!(sheet.place(1, 1), None);
     }
 }
