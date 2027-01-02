@@ -348,8 +348,10 @@ pub fn emoji_are_one_picture_each(draw: &mut Draw<'_>) {
             let colors = letter.pixels.chunks(4).filter(|pixel| pixel[..3].iter().max() > pixel[..3].iter().min());
             assert!(colors.count() > letter.w * letter.h / 20, "{text:?} at {size_px} has no colours");
         }
-        let clear = letter.pixels.chunks(4).filter(|pixel| *pixel == [0; 4]).count();
-        assert!(clear > 0, "{text:?} at {size_px} is on something");
+        // This flag is a rectangle on Windows. Its corners are so little round that no pixel is all clear if it is small, but none of them is full.
+        let most = if cfg!(windows) && text.starts_with('🏳') { 254 } else { 0 };
+        let clearest = letter.pixels.chunks(4).map(|pixel| pixel[3]).min();
+        assert!(clearest <= Some(most), "{text:?} at {size_px} is on something: no alpha is below {clearest:?}");
     }
 }
 
