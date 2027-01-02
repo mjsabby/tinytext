@@ -3,7 +3,7 @@
 
 This is run by hand when a font or Unicode changes, and never as a part of a build.
 
-    pip install fonttools uharfbuzz brotli
+    pip install fonttools uharfbuzz brotli skia-pathops
     python3 tools/build_tables.py --inter InterVariable.ttf --mono JetBrainsMono-Regular.ttf \\
         --emoji-test emoji-test.txt --emoji-data emoji-data.txt
 
@@ -18,6 +18,9 @@ tables and no others, each as .ttf and as .woff2:
   draws text can be told.
 - JetBrainsMono.
 
+Letters whose parts lie on top of each other are marked as such. What draws them has to take more care there, or the edges would be too dark where
+two of them meet, and it can be about three times as fast with all others.
+
 They are under the SIL Open Font License, as the fonts are that they were made from.
 """
 
@@ -27,11 +30,14 @@ import pathlib
 import re
 import unicodedata
 
+import pathops
 import uharfbuzz as hb
 from fontTools import subset
+from fontTools.pens.areaPen import AreaPen
 from fontTools.pens.boundsPen import BoundsPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib import TTFont
+from fontTools.ttLib.tables._g_l_y_f import OVERLAP_COMPOUND, flagOverlapSimple
 from fontTools.varLib.instancer import instantiateVariableFont
 
 # All widths are in these, whatever the font has.
@@ -158,6 +164,28 @@ def tabular_from(inter):
         elif record.nameID in (6, 25):
             record.string = record.toUnicode().replace("Inter", "InterTnum", 1)
     return with_only(font, list(chars), [])
+
+
+def mark_overlaps(font, weights=()):
+    """Marks letters that cover some places twice. If that is less than 1/4096 of the square of their size, no pixel is off by more than it may be."""
+    least, count = font["head"].unitsPerEm ** 2 / 4096, 0
+    for name in font.getGlyphOrder():
+        glyph = font["glyf"][name]
+        for weight in weights or (None,):
+            glyphs, path = font.getGlyphSet(location=weight and {"wght": weight}), pathops.Path()
+            glyphs[name].draw(path.getPen(glyphSet=glyphs))
+            # This counts such places twice, and the area of the outline around everything once.
+            twice = AreaPen(glyphs)
+            glyphs[name].draw(twice)
+            path.simplify(fix_winding=True)
+            if abs(twice.value) - abs(path.area) > least:
+                if glyph.isComposite():
+                    glyph.components[0].flags |= OVERLAP_COMPOUND
+                else:
+                    glyph.flags[0] |= flagOverlapSimple
+                count += 1
+                break
+    return count
 
 
 class Face:
@@ -425,7 +453,8 @@ def main():
 
     if args.fonts:
         args.fonts.mkdir(parents=True, exist_ok=True)
-        for name, font in [("Inter", inter), ("InterTnum", tabular), ("JetBrainsMono", mono)]:
+        for name, font, weights in [("Inter", inter, WEIGHTS), ("InterTnum", tabular, WEIGHTS), ("JetBrainsMono", mono, ())]:
+            print(f"{name}: {mark_overlaps(font, weights)} glyphs overlap")
             for flavor in [None, "woff2"]:
                 path = args.fonts / f"{name}.{flavor or 'ttf'}"
                 path.write_bytes(saved(font, flavor))

@@ -489,6 +489,34 @@ fn small_letters_are_drawn_between_pixels() {
 }
 
 #[test]
+fn letters_are_where_their_clusters_are_however_long_a_line_is() {
+    const PARTS: [&str; 10] = ["a", "AWAY", "To 7", "1,234.5", " ", "“", "é", "o\u{301}", "→", "\t"];
+    let (mut atlas, mut mock, mut at) = (Atlas::<1024>::new(1024), Mock::new(1024), 0_usize);
+    for count in 0..120 {
+        let text: String = (0..count)
+            .map(|_| {
+                at = (at * 5 + 3) % 8_192;
+                PARTS[at / 7 % PARTS.len()]
+            })
+            .collect();
+        for font in [INTER.font, COLUMNS.font, Font::MonoRegular] {
+            // Letters as large as this begin at whole pixels.
+            let style = Style { font, size: 20.0, ..INTER };
+            let (_, quads) = frame(&mut atlas, &mut mock, |painter| painter.text(&text, &style, 0.3, 20.0));
+            let mut units = 0;
+            let mut pens = Vec::new();
+            for cluster in clusters(&text, font) {
+                if !cluster.is_blank {
+                    pens.push((0.3 + units as f32 * (20.0 / UNITS_PER_EM)).round());
+                }
+                units += cluster.advance;
+            }
+            assert_eq!(quads.iter().map(|quad| quad.pos[0] - 1.0).collect::<Vec<_>>(), pens, "{text:?} {font:?}");
+        }
+    }
+}
+
+#[test]
 fn long_lines_end_where_they_were_measured() {
     let (mut atlas, mut mock) = (Atlas::<1024>::new(512), Mock::new(512));
     let text = "AAPL 1,111.11 Type, AWAY “To” fi café 7,904.84% ".repeat(20);

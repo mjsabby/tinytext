@@ -64,6 +64,83 @@ impl Inter {
     }
 }
 
+/// How many kinds of letters of ASCII there are that are kerned alike with what comes after them, and with what comes before them.
+const KINDS: [usize; 2] = [57, 54];
+
+/// What has to be known of a letter of ASCII to go through a text.
+#[derive(Clone, Copy)]
+pub(crate) struct Letter {
+    pub width: u16,
+    /// Its width in columns of figures if it looks different there, or 0.
+    pub tabular: u16,
+    /// Where the kerns with what comes after it begin.
+    pub row: u16,
+    /// Which one of them it is for what comes before it.
+    column: u16,
+}
+
+/// The same as in [`Inter`], for letters of ASCII only. Nearly all text is that, and here it takes two steps to get to a kern and not five.
+pub(crate) struct Ascii {
+    pub letters: [Letter; ASCII_COUNT],
+    kerns: [i16; KINDS[0] * KINDS[1]],
+}
+
+pub(crate) static ASCII_REGULAR: Ascii = Ascii::of(&crate::generated_tables::INTER_REGULAR);
+pub(crate) static ASCII_SEMI_BOLD: Ascii = Ascii::of(&crate::generated_tables::INTER_SEMI_BOLD);
+
+impl Ascii {
+    /// The kern between the letter that a row is of and another one.
+    #[inline]
+    pub fn kern(&self, row: usize, letter: &Letter) -> i32 {
+        self.kerns.get(row.wrapping_add(letter.column as usize)).copied().unwrap_or(0) as i32
+    }
+
+    /// This is done by the compiler. What goes wrong is an error there.
+    #[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+    const fn of(inter: &Inter) -> Self {
+        /// Numbers letters of a kind, from 0 on, in the order that they are first seen in.
+        const fn number(kinds: &[u8; COUNT]) -> ([usize; ASCII_COUNT], usize) {
+            let (mut numbers, mut count, mut at) = ([0; ASCII_COUNT], 0, 0);
+            while at < ASCII_COUNT {
+                let mut same = 0;
+                while kinds[same] != kinds[at] {
+                    same += 1;
+                }
+                if same == at {
+                    numbers[at] = count;
+                    count += 1;
+                } else {
+                    numbers[at] = numbers[same];
+                }
+                at += 1;
+            }
+            (numbers, count)
+        }
+        let ((rows, row_count), (columns, column_count)) = (number(&inter.left), number(&inter.right));
+        assert!(row_count <= KINDS[0] && column_count <= KINDS[1]);
+        let nothing = Letter { width: 0, tabular: 0, row: 0, column: 0 };
+        let mut all = Self { letters: [nothing; ASCII_COUNT], kerns: [0; KINDS[0] * KINDS[1]] };
+        let mut at = 0;
+        while at < ASCII_COUNT {
+            let row = rows[at] * KINDS[1];
+            all.letters[at] = Letter {
+                width: inter.widths[at],
+                tabular: inter.tabular[at],
+                row: row as u16,
+                column: columns[at] as u16,
+            };
+            let mut after = 0;
+            while after < ASCII_COUNT {
+                let kern = inter.kerns[inter.left[at] as usize * inter.columns as usize + inter.right[after] as usize];
+                all.kerns[row + columns[after]] = inter.steps[kern as usize];
+                after += 1;
+            }
+            at += 1;
+        }
+        all
+    }
+}
+
 /// A font with letters that are all of one width.
 pub(crate) struct Mono {
     pub above: u16,

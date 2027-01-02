@@ -59,6 +59,7 @@ library!(HarfBuzz, "libharfbuzz.so.0", {
     fn hb_ot_var_get_axis_infos(face: *mut c_void, start: c_uint, count: *mut c_uint, axes: *mut AxisInfo) -> c_uint;
     fn hb_font_create(face: *mut c_void) -> *mut c_void;
     fn hb_font_destroy(font: *mut c_void);
+    fn hb_font_get_nominal_glyph(font: *mut c_void, character: u32, glyph: *mut u32) -> c_int;
     fn hb_font_set_scale(font: *mut c_void, x: c_int, y: c_int);
     fn hb_font_set_var_coords_design(font: *mut c_void, coordinates: *const f32, count: c_uint);
     fn hb_buffer_create() -> *mut c_void;
@@ -126,6 +127,18 @@ impl Shaper {
     /// Writes down what a letter is made of. Says whether the font has all of it.
     pub fn shape(&mut self, text: &str, size_px: u16, glyphs: &mut Vec<Glyph>) -> bool {
         glyphs.clear();
+        let mut chars = text.chars();
+        if let (Some(c), None) = (chars.next(), chars.next()) {
+            // Most are in the font, and nothing in these fonts would have another glyph stand for one that is alone.
+            let mut id = 0;
+            // SAFETY: The font is alive, and it only writes to `id`.
+            let is_there = unsafe { (self.api.hb_font_get_nominal_glyph)(self.font.as_ptr(), c.into(), &raw mut id) };
+            if is_there != 0 && id != 0 {
+                glyphs.push(Glyph { id, right: 0, up: 0 });
+                return true;
+            }
+            // It may still be put together from a letter and an accent that are.
+        }
         let (Ok(length), scale) = (c_int::try_from(text.len()), i32::from(size_px).saturating_mul(64)) else {
             return false;
         };
@@ -183,4 +196,25 @@ fn axes_at(api: &HarfBuzz, face: &Owned, weight: f32) -> Option<Vec<f32>> {
     let axes = axes.get(..count as usize)?;
     let has_weight = axes.iter().any(|axis| axis.tag == WEIGHT && (axis.min..=axis.max).contains(&weight));
     has_weight.then(|| axes.iter().map(|axis| if axis.tag == WEIGHT { weight } else { axis.default }).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_letter_that_is_not_there_is_put_together() {
+        let font = Rc::<[u8]>::from(&include_bytes!("../../tests/fonts/Inter.ttf")[..]);
+        let (mut shaper, mut glyphs) = (Shaper::new(&font, Some(400.0)).unwrap(), vec![]);
+        let mut shape = |text: &str| shaper.shape(text, 32, &mut glyphs).then(|| glyphs.clone());
+        let [a, both, apart] = ["a", "\u{101}", "a\u{304}"].map(|text| shape(text).unwrap());
+        assert_eq!((a.len(), both.len()), (1, 2));
+        // It is the letter of this font, and not of another one.
+        assert_eq!(both[0].id, a[0].id);
+        assert_eq!(
+            both.iter().map(|glyph| glyph.id).collect::<Vec<_>>(),
+            apart.iter().map(|glyph| glyph.id).collect::<Vec<_>>()
+        );
+        assert!(shape("\u{416}").is_none());
+    }
 }
