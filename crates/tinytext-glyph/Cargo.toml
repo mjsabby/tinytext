@@ -1,0 +1,21 @@
+[package]
+name = "tinytext-glyph"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Measures text in Inter and JetBrains Mono from tables made ahead of time, and turns it into quads for the GPU. For English, code and emoji."
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["text", "glyph", "atlas", "emoji", "webgpu"]
+categories = ["text-processing", "gui", "rendering", "wasm", "no-std::no-alloc"]
+
+[dependencies]
+tinytext-layout = { version = "0.1.0", path = "../tinytext-layout", default-features = false }
+
+[dev-dependencies]
+tinytext-layout = { version = "0.1.0", path = "../tinytext-layout" }
+unicode-segmentation = "1.12"
+
+[lints]
+workspace = true
