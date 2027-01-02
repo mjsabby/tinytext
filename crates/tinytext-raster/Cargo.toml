@@ -1,0 +1,38 @@
+[package]
+name = "tinytext-raster"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Draws the letters of tinytext-glyph from TrueType outlines, in plain Rust. It needs no system, no allocator and no other crate."
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["text", "glyph", "rasterizer", "truetype", "no-std"]
+categories = ["text-processing", "gui", "rendering", "wasm", "no-std::no-alloc"]
+
+[features]
+default = ["alloc"]
+# Keeps letters in memory until they are taken. Without it the crate needs no allocator at all.
+alloc = []
+
+[dependencies]
+tinytext-glyph = { version = "0.1.0", path = "../tinytext-glyph" }
+
+# What the tests compare with.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tinytext-os = { version = "0.1.0", path = "../tinytext-os" }
+
+[[test]]
+name = "frames"
+required-features = ["alloc"]
+
+[[test]]
+name = "system"
+required-features = ["alloc"]
+
+[[bench]]
+name = "raster"
+harness = false
+
+[lints]
+workspace = true

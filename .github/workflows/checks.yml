@@ -13,6 +13,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # The tests of `tinytext-raster` compare it with `tinytext-os`, which opens these while it runs.
+      - run: |
+          sudo apt-get update
+          sudo apt-get install --yes libpangocairo-1.0-0 fonts-noto-color-emoji fonts-dejavu-core
       - run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt --target wasm32-unknown-unknown --target thumbv7em-none-eabihf --target thumbv6m-none-eabi
       - run: rustup default stable
       - run: cargo fmt --all --check
@@ -37,7 +41,7 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
-  # `tinytext-os` draws with the system that it runs on. It is no default member, so nothing above builds it.
+  # `tinytext-os` draws with the system that it runs on. It is no default member, and above it is only built for the tests of another one.
   systems:
     strategy:
       fail-fast: false

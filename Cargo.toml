@@ -1,7 +1,7 @@
 [workspace]
-members = ["crates/tinytext-glyph", "crates/tinytext-layout", "crates/tinytext-os"]
+members = ["crates/tinytext-glyph", "crates/tinytext-layout", "crates/tinytext-os", "crates/tinytext-raster"]
 # What builds for everything, down to chips without a system. The rest is asked for with `-p tinytext-os`.
-default-members = ["crates/tinytext-glyph", "crates/tinytext-layout"]
+default-members = ["crates/tinytext-glyph", "crates/tinytext-layout", "crates/tinytext-raster"]
 resolver = "3"
 
 [workspace.package]

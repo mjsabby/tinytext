@@ -9,6 +9,8 @@ This repository is a Cargo workspace:
   the other, and two closures have them work together.
 - [`crates/tinytext-os`](crates/tinytext-os): draws the letters for that atlas with Windows, Linux, macOS, iOS, Android or a browser. It is no default
   member, as it is the only one that needs a system: ask for it with `-p tinytext-os`.
+- [`crates/tinytext-raster`](crates/tinytext-raster): draws them without a system, from the outlines in the same three font files. It has no emoji, and can
+  be put in front of `tinytext-os` or anything else that does.
 
 ```sh
 cargo test
