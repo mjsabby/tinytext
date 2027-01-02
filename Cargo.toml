@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/tinytext-layout"]
+members = ["crates/tinytext-glyph", "crates/tinytext-layout"]
 resolver = "3"
 
 [workspace.package]

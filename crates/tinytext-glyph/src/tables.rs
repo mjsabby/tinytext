@@ -1,0 +1,190 @@
+//! What the tables that `tools/build_tables.py` writes are made of, and how things are found in them.
+
+use crate::generated_tables::{ACCENTS, BLANK, BLOCKS, COUNT, EMOJI, PICTOGRAPHIC, ROOTS};
+use core::cmp::Ordering;
+
+/// Stands for the width of a character that a font does not have.
+const NOT_THERE: u16 = u16::MAX;
+
+/// A cut of Inter. Its widths are in 1/2048 of its size, as all others are.
+pub(crate) struct Inter {
+    pub above: u16,
+    pub below: u16,
+    pub widths: [u16; COUNT],
+    /// The widths of characters that look different in columns of figures, and 0 for all others.
+    pub tabular: [u16; COUNT],
+    /// Which characters are kerned alike with what comes after them.
+    pub left: [u8; COUNT],
+    /// Which characters are kerned alike with what comes before them.
+    pub right: [u8; COUNT],
+    /// How many kinds of `right` there are.
+    pub columns: u16,
+    /// By how much letters are kerned at all.
+    pub steps: &'static [i16],
+    /// Which of the steps it is, for every kind of `left` and every kind of `right`.
+    pub kerns: &'static [u8],
+}
+
+impl Inter {
+    #[inline]
+    pub fn width(&self, place: usize) -> Option<u16> {
+        self.widths.get(place).copied().filter(|width| *width != NOT_THERE)
+    }
+
+    /// The width in columns of figures, if the character looks different there.
+    #[inline]
+    pub fn tabular(&self, place: usize) -> Option<u16> {
+        self.tabular.get(place).copied().filter(|width| *width != 0)
+    }
+
+    /// How much closer two characters are to each other than their widths say, or farther apart.
+    #[inline]
+    pub fn kern(&self, left: usize, right: usize) -> i16 {
+        let found = || {
+            let (row, column) = (*self.left.get(left)?, *self.right.get(right)?);
+            let at = usize::from(row).saturating_mul(self.columns.into()).saturating_add(column.into());
+            self.steps.get(usize::from(*self.kerns.get(at)?)).copied()
+        };
+        found().unwrap_or(0)
+    }
+}
+
+/// A font with letters that are all of one width.
+pub(crate) struct Mono {
+    pub above: u16,
+    pub below: u16,
+    pub width: u16,
+    /// A bit for each character, for whether the font has it.
+    pub there: [u32; COUNT.div_ceil(32)],
+}
+
+impl Mono {
+    #[inline]
+    pub fn has(&self, place: usize) -> bool {
+        self.there.get(place >> 5).is_some_and(|bits| bits >> (place & 31) & 1 == 1)
+    }
+}
+
+/// A letter, the accent after it, and both in one.
+pub(crate) struct Accent(pub char, pub char, pub char, pub &'static str);
+
+/// A character of an emoji, after all those before it.
+pub(crate) struct EmojiNode {
+    /// The character, and two bits above it.
+    bits: u32,
+    first: u16,
+    count: u16,
+}
+
+const IS_WHOLE: u32 = 1 << 30;
+const IS_TEXT: u32 = 1 << 31;
+
+impl EmojiNode {
+    pub const fn new(c: u32, first: u16, count: u16, is_whole: bool, is_text: bool) -> Self {
+        let bits = c | if is_whole { IS_WHOLE } else { 0 } | if is_text { IS_TEXT } else { 0 };
+        Self { bits, first, count }
+    }
+
+    /// Whether an emoji may end here.
+    pub fn is_whole(&self) -> bool {
+        self.bits & IS_WHOLE != 0
+    }
+
+    /// Whether this is text unless something says that it is an emoji.
+    pub fn is_text(&self) -> bool {
+        self.bits & IS_TEXT != 0
+    }
+
+    /// What goes on from here with a character, and its place among all nodes.
+    pub fn child(&self, c: char) -> Option<(u32, &'static Self)> {
+        child(self.first, self.count, c)
+    }
+
+    /// What begins with a character.
+    pub fn root(c: char) -> Option<(u32, &'static Self)> {
+        child(0, ROOTS, c)
+    }
+}
+
+fn child(first: u16, count: u16, c: char) -> Option<(u32, &'static EmojiNode)> {
+    let (first, wanted) = (usize::from(first), u32::from(c));
+    let nodes = EMOJI.get(first..first.saturating_add(count.into()))?;
+    let at = nodes.binary_search_by_key(&wanted, |node| node.bits & !(IS_WHOLE | IS_TEXT)).ok()?;
+    Some((u32::try_from(first.saturating_add(at)).ok()?, nodes.get(at)?))
+}
+
+/// Where a character is in the tables of the fonts.
+#[inline]
+pub(crate) fn place_of(c: char) -> Option<usize> {
+    if matches!(c, ' '..='~') {
+        // These are the first ones.
+        return (c as usize).checked_sub(0x20);
+    }
+    let (first, _, place) = BLOCKS.get(block_of(&BLOCKS, c, |block| (block.0, block.1))?)?;
+    usize::from(*place).checked_add((c as usize).checked_sub(*first as usize)?)
+}
+
+/// Whether there is nothing to be seen of a character in the fonts.
+pub(crate) fn is_blank(c: char) -> bool {
+    BLANK.binary_search(&c).is_ok()
+}
+
+/// Whether a character is an emoji, or is kept for one.
+pub(crate) fn is_pictographic(c: char) -> bool {
+    block_of(&PICTOGRAPHIC, c, |block| *block).is_some()
+}
+
+/// A letter and the accent after it in one.
+pub(crate) fn with_accent(letter: char, accent: char) -> Option<(char, &'static str)> {
+    let at = ACCENTS.binary_search_by_key(&(letter, accent), |known| (known.0, known.1)).ok()?;
+    ACCENTS.get(at).map(|known| (known.2, known.3))
+}
+
+fn block_of<T>(blocks: &[T], c: char, ends: impl Fn(&T) -> (char, char)) -> Option<usize> {
+    let order = |block: &T| match ends(block) {
+        (_, last) if last < c => Ordering::Less,
+        (first, _) if first > c => Ordering::Greater,
+        _ => Ordering::Equal,
+    };
+    blocks.binary_search_by(order).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::generated_tables::{INTER_REGULAR, INTER_SEMI_BOLD, MONO};
+
+    #[test]
+    fn every_character_is_in_a_font_and_has_a_place_of_its_own() {
+        assert_eq!((BLOCKS[0].0, BLOCKS[0].2, place_of('~')), (' ', 0, Some(94)));
+        let all: Vec<char> = (0..0x11_0000).filter_map(char::from_u32).filter(|c| place_of(*c).is_some()).collect();
+        assert_eq!(all.len(), COUNT);
+        for (place, c) in all.into_iter().enumerate() {
+            assert_eq!(place_of(c), Some(place), "{c:?}");
+            assert!(INTER_REGULAR.width(place).is_some() || MONO.has(place), "{c:?}");
+            assert_eq!(INTER_REGULAR.width(place).is_some(), INTER_SEMI_BOLD.width(place).is_some(), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn what_is_looked_up_is_sorted() {
+        assert!(BLANK.is_sorted() && PICTOGRAPHIC.is_sorted());
+        assert!(ACCENTS.is_sorted_by_key(|known| (known.0, known.1)));
+        for known in &ACCENTS {
+            assert!(known.3.chars().eq([known.2]) && place_of(known.2).is_some());
+        }
+    }
+
+    #[test]
+    fn all_nodes_are_below_another_and_lead_to_an_emoji() {
+        let mut below = vec![0; EMOJI.len()];
+        below[..usize::from(ROOTS)].fill(1);
+        for (at, node) in EMOJI.iter().enumerate() {
+            assert!(node.count > 0 || node.is_whole());
+            assert!(node.count == 0 || usize::from(node.first) > at);
+            let (from, to) = (usize::from(node.first), usize::from(node.first) + usize::from(node.count));
+            below[from..to].iter_mut().for_each(|times| *times += 1);
+        }
+        assert!(below.iter().all(|times| *times == 1));
+    }
+}
