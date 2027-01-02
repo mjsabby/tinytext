@@ -15,7 +15,8 @@ let price = Style { font: Font::InterRegular { tnum: true }, size: 14.0, color: 
 assert_eq!(price.width("1,111.11"), price.width("8,888.88"));
 ```
 
-Then say how a letter is drawn by implementing `GlyphBackend`, and have a frame put into quads:
+Then say how a letter is drawn by implementing `GlyphBackend`, or take the one for your system from [`tinytext-os`](../tinytext-os), and have a frame put
+into quads:
 
 ```rust,ignore
 let mut atlas = Atlas::<4096>::new(1024); // Two pictures of 1024 by 1024 pixels, and 128 KB to remember up to 4096 letters.

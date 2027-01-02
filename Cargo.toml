@@ -1,5 +1,7 @@
 [workspace]
-members = ["crates/tinytext-glyph", "crates/tinytext-layout"]
+members = ["crates/tinytext-glyph", "crates/tinytext-layout", "crates/tinytext-os"]
+# What builds for everything, down to chips without a system. The rest is asked for with `-p tinytext-os`.
+default-members = ["crates/tinytext-glyph", "crates/tinytext-layout"]
 resolver = "3"
 
 [workspace.package]
@@ -10,7 +12,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/mjsabby/tinytext"
 
 [workspace.lints.rust]
-# Forbidden in the library itself. A test needs it to count allocations.
+# Forbidden in the libraries themselves. A test needs it to count allocations, and `tinytext-os` to call the system.
 unsafe_code = "deny"
 missing_docs = "warn"
 
