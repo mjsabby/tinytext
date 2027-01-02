@@ -1,9 +1,11 @@
 //! Turns text into quads, one for each letter, which the GPU draws all at once.
 
-use crate::atlas::{Atlas, AtlasKind, BORDER, Found, GlyphBackend, LARGEST_TEXT, RasterMetrics, size_in_atlas};
-use crate::generated_tables::{INTER_REGULAR, INTER_SEMI_BOLD, MONO};
-use crate::router::{Font, FontFace, Found as Routed, NO_PLACE, Style, UNITS_PER_EM, may_combine_after_ascii};
-use crate::tables::ASCII_COUNT;
+use crate::atlas::{Atlas, AtlasKind, Found, GlyphBackend, LARGEST_TEXT, Placed, size_in_atlas};
+use crate::generated_tables::MONO;
+use crate::router::{
+    Font, FontFace, Found as Routed, NO_PLACE, SAFE_I32_LEN, Style, UNITS_PER_EM, may_combine_after_ascii,
+};
+use crate::tables::{ASCII_COUNT, ASCII_REGULAR, ASCII_SEMI_BOLD, Ascii};
 
 /// Up to this size, in pixels, letters are also drawn between pixels.
 const LARGEST_BETWEEN_PIXELS: u16 = 18;
@@ -71,7 +73,8 @@ impl<const GLYPHS: usize> Atlas<GLYPHS> {
         self.begin_frame();
         let mut pass = |atlas: &mut Self, backend: &mut dyn GlyphBackend| {
             atlas.begin_pass();
-            let mut painter = Painter { atlas, backend, scale, quads: &mut *quads, drawn: Drawn::default() };
+            let mut painter =
+                Painter { atlas, backend, scale, quads: &mut *quads, drawn: Drawn::default(), block: Block::new() };
             draw(&mut painter);
             painter.drawn
         };
@@ -87,6 +90,138 @@ pub struct Painter<'f, const GLYPHS: usize> {
     scale: f32,
     quads: &'f mut [GlyphQuad],
     drawn: Drawn,
+    block: Block,
+}
+
+/// How many of them are done at once, where that can be.
+const LANES: usize = 8;
+/// Whether there are instructions that do the same to many numbers. Where there are none, to calculate more than is needed only takes longer.
+const HAS_LANES: bool = cfg!(any(target_arch = "x86_64", target_arch = "aarch64", target_feature = "simd128"));
+/// How many letters are gone through together.
+const BLOCK: usize = if HAS_LANES { 64 } else { 32 };
+/// So few are done faster one by one. Most of what stands on its own in a program is that short.
+const FEW: usize = if HAS_LANES { 5 } else { BLOCK };
+const _: () = assert!(BLOCK.is_power_of_two() && BLOCK.is_multiple_of(LANES));
+
+/// Letters of ASCII in a row, without the spaces between them.
+///
+/// Each thing there is to know of them is found out for all of them, and then the next. So there is never more to keep at hand than a processor has
+/// registers, and many are done at once where they do not depend on each other. Gone through one by one, each letter takes twice as long.
+struct Block {
+    letters: [u8; BLOCK],
+    faces: [FontFace; BLOCK],
+    /// How far they are from the start of the line, in [`UNITS_PER_EM`].
+    units: [i32; BLOCK],
+    /// Which pixel each begins at.
+    pens: [f32; BLOCK],
+    /// The lower half of what it has for a key in the atlas.
+    keys: [u32; BLOCK],
+}
+
+/// How far a line has been gone through.
+#[derive(Clone, Copy)]
+struct Place {
+    /// How many bytes of it.
+    at: usize,
+    /// How far that is, in [`UNITS_PER_EM`].
+    units: i32,
+    /// Where the letter before it is in the tables of the font, or [`NO_PLACE`] if that is not kerned.
+    before: u16,
+}
+
+impl Block {
+    const fn new() -> Self {
+        Self {
+            letters: [0; BLOCK],
+            faces: [FontFace::InterRegular; BLOCK],
+            units: [0; BLOCK],
+            pens: [0.0; BLOCK],
+            keys: [0; BLOCK],
+        }
+    }
+
+    /// Takes letters from a line until there is something else, and says how many. `step` gives the face, the kern before it, the width and the row of
+    /// kerns of one, given which one it is and the row of the one before.
+    #[inline(always)]
+    fn fill(
+        &mut self,
+        bytes: &[u8],
+        font: Font,
+        place: &mut Place,
+        step: impl Fn(usize, usize) -> (FontFace, i32, i32, usize),
+    ) -> usize {
+        let letter_at = |at: usize| bytes.get(at).map(|byte| usize::from(byte.wrapping_sub(b' ')));
+        // Where a letter is in the tables, if it is kerned.
+        let kerned = |letter: usize| match step(letter, 0) {
+            (FontFace::InterRegular | FontFace::InterSemiBold, ..) => letter as u16,
+            _ => NO_PLACE,
+        };
+        // What is before the first one may be none of ASCII. From there on all are, and no row has kerns but those that `step` gives.
+        let first = letter_at(place.at).filter(|letter| *letter < ASCII_COUNT).map_or(NO_PLACE, kerned);
+        let units = place.units.wrapping_add(font.kern(place.before, first));
+        let mut most = BLOCK;
+        loop {
+            let (mut taken, mut count, mut units, mut row) = (0_usize, 0_usize, units, 0_usize);
+            for byte in bytes.get(place.at..).unwrap_or_default().iter().take(most) {
+                let letter = usize::from(byte.wrapping_sub(b' '));
+                if letter >= ASCII_COUNT {
+                    break;
+                }
+                let (face, kern, width, next_row) = step(letter, row);
+                units = units.wrapping_add(kern);
+                // It is never as many as that, but so a compiler sees it as well.
+                let to = count & (BLOCK - 1);
+                if let (Some(to_letter), Some(to_face), Some(to_units)) =
+                    (self.letters.get_mut(to), self.faces.get_mut(to), self.units.get_mut(to))
+                {
+                    (*to_letter, *to_face, *to_units) = (*byte, face, units);
+                }
+                count = count.wrapping_add(usize::from(*byte != b' '));
+                (taken, units, row) = (taken.wrapping_add(1), units.wrapping_add(width), next_row);
+            }
+            let end = place.at.wrapping_add(taken);
+            if taken == 0 {
+                return 0;
+            }
+            if bytes.get(end).is_some_and(|next| *next >= 0x80 && may_combine_after_ascii(*next)) {
+                // The last one may be another letter with what comes after it. This is rare enough to begin anew.
+                most = taken.wrapping_sub(1);
+                continue;
+            }
+            *place = Place { at: end, units, before: letter_at(end.wrapping_sub(1)).map_or(NO_PLACE, kerned) };
+            return count;
+        }
+    }
+
+    /// Finds out which pixels the letters begin at, and with which keys they are in the atlas.
+    // `as_chunks` is slower: https://github.com/rust-lang/rust/issues/165050
+    #[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
+    #[inline]
+    fn place(&mut self, count: usize, base: f32, scale: f32, drawn_size: u16, is_between: bool) {
+        // Small letters are where they are to a quarter of a pixel.
+        let (share, bits, mask) = if is_between { (4.0, 2, 3) } else { (1.0, 0, 0) };
+        let (base, scale, size) = (base * share, scale * share, u32::from(drawn_size) << 8);
+        if count <= FEW {
+            let to = self.pens.iter_mut().zip(&mut self.keys);
+            for ((units, face), (pen, key)) in self.units.iter().zip(&self.faces).zip(to).take(count) {
+                let at = whole_i32(base + *units as f32 * scale);
+                (*pen, *key) = ((at >> bits) as f32, size | ((at & mask) as u32) << 4 | *face as u32);
+            }
+            return;
+        }
+        let from = self.units.chunks_exact(LANES).zip(self.faces.chunks_exact(LANES));
+        let to = self.pens.chunks_exact_mut(LANES).zip(self.keys.chunks_exact_mut(LANES));
+        for ((units, faces), (pens, keys)) in from.zip(to).take(count.div_ceil(LANES)) {
+            let (Ok(units), Ok(faces)) = (<[i32; LANES]>::try_from(units), <[FontFace; LANES]>::try_from(faces)) else {
+                return;
+            };
+            let at = whole_many(units.map(|units| base + units as f32 * scale));
+            pens.copy_from_slice(&at.map(|at| (at >> bits) as f32));
+            let (faces, mut found) = (faces.map(|face| face as u32), at.map(|at| size | ((at & mask) as u32) << 4));
+            found.iter_mut().zip(faces).for_each(|(key, face)| *key |= face);
+            keys.copy_from_slice(&found);
+        }
+    }
 }
 
 impl<const GLYPHS: usize> Painter<'_, GLYPHS> {
@@ -96,335 +231,165 @@ impl<const GLYPHS: usize> Painter<'_, GLYPHS> {
             return;
         }
         let size = style.size * self.scale;
-        let x_px = x * self.scale;
-        let baseline_px = baseline * self.scale;
-        let baseline_i = whole_i32(baseline_px);
-        let unit_px = size * (1.0 / UNITS_PER_EM);
-        let drawn_size = ((size + 0.5) as u16).clamp(1, LARGEST_TEXT);
-        let subpx = drawn_size <= LARGEST_BETWEEN_PIXELS;
-        let stretched = size > f32::from(LARGEST_TEXT);
-        let color = style.color;
-
-        if !stretched && text.len() <= 500_000 {
-            match style.font {
-                Font::InterRegular { tnum: false } => {
-                    self.text_inter_1x(
-                        text,
-                        &INTER_REGULAR,
-                        style.font,
-                        FontFace::InterRegular,
-                        x_px,
-                        baseline_px,
-                        baseline_i,
-                        unit_px,
-                        size,
-                        drawn_size,
-                        subpx,
-                        color,
-                    );
-                    return;
-                }
-                Font::InterSemiBold { tnum: false } => {
-                    self.text_inter_1x(
-                        text,
-                        &INTER_SEMI_BOLD,
-                        style.font,
-                        FontFace::InterSemiBold,
-                        x_px,
-                        baseline_px,
-                        baseline_i,
-                        unit_px,
-                        size,
-                        drawn_size,
-                        subpx,
-                        color,
-                    );
-                    return;
-                }
-                _ => {}
-            }
-        }
-        self.text_general(text, style, x_px, baseline_px, baseline_i, unit_px, size, drawn_size, subpx, stretched);
-    }
-
-    /// Specialized hot path for 1:1 non-tabular Inter (the common UI / prose case): disjoint local borrows and zero per-glyph font dispatch.
-    #[allow(clippy::too_many_arguments)]
-    fn text_inter_1x(
-        &mut self,
-        text: &str,
-        inter: &'static crate::tables::Inter,
-        font: Font,
-        face: FontFace,
-        x_px: f32,
-        baseline_px: f32,
-        baseline_i: i32,
-        unit_px: f32,
-        size: f32,
-        drawn_size: u16,
-        subpx: bool,
-        color: u32,
-    ) {
-        let bytes = text.as_bytes();
-        let cols = usize::from(inter.columns);
-        let widths = &inter.widths;
-        let left = &inter.left;
-        let right = &inter.right;
-        let kerns = inter.kerns;
-        let steps = inter.steps;
-        let pen_base = if subpx { x_px * 4.0 } else { x_px };
-        let pen_scale = if subpx { unit_px * 4.0 } else { unit_px };
-        let key_base = (u64::from(drawn_size) << 8) | u64::from(face as u8);
-        let (mask_age, color_age, pass) = self.atlas.ages();
-        let baseline_f = baseline_i as f32;
-
-        let atlas = &mut *self.atlas;
-        let quads = &mut *self.quads;
-        let backend = &mut *self.backend;
-        let mut drawn = self.drawn;
-        let (mut at, mut units, mut row_off) = (0_usize, 0_i32, 0_usize);
-
-        while let Some(&b) = bytes.get(at) {
-            let idx = b.wrapping_sub(b' ');
-            if usize::from(idx) < ASCII_COUNT
-                && bytes.get(at.wrapping_add(1)).is_none_or(|&n| n < 0x80 || !may_combine_after_ascii(n))
-            {
-                let p = usize::from(idx);
-                let w = i32::from(widths.get(p).copied().unwrap_or(0));
-                let col = usize::from(right.get(p).copied().unwrap_or(0));
-                let k =
-                    kerns.get(row_off.wrapping_add(col)).and_then(|&s| steps.get(usize::from(s))).copied().unwrap_or(0);
-                units = units.wrapping_add(i32::from(k));
-                let scaled_pen = pen_base + units as f32 * pen_scale;
-                units = units.wrapping_add(w);
-                row_off = usize::from(left.get(p).copied().unwrap_or(0)).wrapping_mul(cols);
-
-                if b != b' ' {
-                    let q = whole_i32(scaled_pen);
-                    let (pen_i, quarters) = if subpx { (q >> 2, (q & 3) as u8) } else { (q, 0) };
-                    let key = (u64::from(b) << 32) | key_base | (u64::from(quarters) << 4);
-                    if let Some(found) = atlas.find_fast(key, mask_age, color_age, pass) {
-                        if let Some(to) = quads.get_mut(drawn.quads) {
-                            *to = place_text_1x(&found, pen_i as f32, baseline_f, color);
-                            drawn.quads = drawn.quads.wrapping_add(1);
-                        } else {
-                            drawn.quads = drawn.quads.saturating_add(1);
-                        }
-                    } else {
-                        let drawn_str = text.get(at..at.wrapping_add(1)).unwrap_or_default();
-                        match atlas.find_glyph(face, u32::from(b), drawn_str, drawn_size, quarters, backend) {
-                            Found::Drawn(found) => {
-                                if let Some(to) = quads.get_mut(drawn.quads) {
-                                    *to = place_text_1x(&found, pen_i as f32, baseline_f, color);
-                                    drawn.quads = drawn.quads.wrapping_add(1);
-                                } else {
-                                    drawn.quads = drawn.quads.saturating_add(1);
-                                }
-                            }
-                            Found::Missing => {}
-                            Found::NoRoom => drawn.left_out = drawn.left_out.saturating_add(1),
-                        }
-                    }
-                }
-                at = at.wrapping_add(1);
-                continue;
-            }
-            let Some(routed) = Routed::first_of_any(text.get(at..).unwrap_or_default(), font) else { break };
-            let kern = if routed.place != NO_PLACE {
-                i32::from(inter.kern_from_row(row_off, usize::from(routed.place)))
-            } else {
-                0
-            };
-            units = units.wrapping_add(kern);
-            let pen = x_px + units as f32 * unit_px;
-            units = units.wrapping_add(routed.advance);
-            row_off = if routed.place != NO_PLACE { inter.row_offset(usize::from(routed.place)) } else { 0 };
-            if !routed.is_blank {
-                drawn = emit_general_parts(
-                    atlas,
-                    quads,
-                    backend,
-                    drawn,
-                    &routed,
-                    pen,
-                    baseline_px,
-                    baseline_f,
-                    size,
-                    drawn_size,
-                    false,
-                    color,
-                );
-            }
-            at = at.wrapping_add(routed.len as usize);
-        }
-        self.drawn = drawn;
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn text_general(
-        &mut self,
-        text: &str,
-        style: &Style,
-        x_px: f32,
-        baseline_px: f32,
-        baseline_i: i32,
-        unit_px: f32,
-        size: f32,
-        drawn_size: u16,
-        subpx: bool,
-        stretched: bool,
-    ) {
-        let color = style.color;
-        let font = style.font;
-        let (inter, plain_face, tab_face, tnum) = match font {
-            Font::InterRegular { tnum } => {
-                (Some(&INTER_REGULAR), FontFace::InterRegular, FontFace::InterRegularTnum, tnum)
-            }
-            Font::InterSemiBold { tnum } => {
-                (Some(&INTER_SEMI_BOLD), FontFace::InterSemiBold, FontFace::InterSemiBoldTnum, tnum)
-            }
-            Font::MonoRegular => (None, FontFace::MonoRegular, FontFace::MonoRegular, false),
+        let (x, baseline, unit) = (x * self.scale, baseline * self.scale, size * (1.0 / UNITS_PER_EM));
+        let line = Line {
+            x,
+            baseline,
+            whole_baseline: whole_i32(baseline) as f32,
+            nothing: 0.0,
+            unit,
+            size,
+            drawn_size: ((size + 0.5) as u16).clamp(1, LARGEST_TEXT),
+            is_stretched: size > f32::from(LARGEST_TEXT),
+            color: style.color,
         };
+        // What one letter after the other is made of, for each kind of font. All of this is as in `Style::width`.
+        let plain = |ascii: &'static Ascii, face: FontFace| {
+            move |letter: usize, row: usize| {
+                let Some(letter) = ascii.letters.get(letter) else { return (face, 0, 0, 0) };
+                (face, ascii.kern(row, letter), letter.width.into(), letter.row.into())
+            }
+        };
+        let tabular = |ascii: &'static Ascii, [face, other]: [FontFace; 2]| {
+            move |letter: usize, row: usize| match ascii.letters.get(letter) {
+                Some(letter) if letter.tabular != 0 => (other, 0, i32::from(letter.tabular), 0),
+                Some(letter) => (face, ascii.kern(row, letter), letter.width.into(), letter.row.into()),
+                None => (face, 0, 0, 0),
+            }
+        };
+        match style.font {
+            _ if line.is_stretched || text.len() > SAFE_I32_LEN => self.letters(text, style.font, &line, None::<Never>),
+            Font::InterRegular { tnum: false } => {
+                self.letters(text, style.font, &line, Some(plain(&ASCII_REGULAR, FontFace::InterRegular)));
+            }
+            Font::InterSemiBold { tnum: false } => {
+                self.letters(text, style.font, &line, Some(plain(&ASCII_SEMI_BOLD, FontFace::InterSemiBold)));
+            }
+            Font::InterRegular { tnum: true } => {
+                let faces = [FontFace::InterRegular, FontFace::InterRegularTnum];
+                self.letters(text, style.font, &line, Some(tabular(&ASCII_REGULAR, faces)));
+            }
+            Font::InterSemiBold { tnum: true } => {
+                let faces = [FontFace::InterSemiBold, FontFace::InterSemiBoldTnum];
+                self.letters(text, style.font, &line, Some(tabular(&ASCII_SEMI_BOLD, faces)));
+            }
+            Font::MonoRegular => {
+                let step = |_, _| (FontFace::MonoRegular, 0, i32::from(MONO.width), 0);
+                self.letters(text, style.font, &line, Some(step));
+            }
+        }
+    }
 
-        let bytes = text.as_bytes();
-        let (mut at, mut units, mut row_off) = (0_usize, 0_i32, 0_usize);
-        let cols = inter.map_or(0, |i| usize::from(i.columns));
-        let pen_base = if subpx { x_px * 4.0 } else { x_px };
-        let pen_scale = if subpx { unit_px * 4.0 } else { unit_px };
-        let key_base_plain = (u64::from(drawn_size) << 8) | u64::from(plain_face as u8);
-        let key_base_tab = (u64::from(drawn_size) << 8) | u64::from(tab_face as u8);
-        let (mask_age, color_age, pass) = self.atlas.ages();
-        let baseline_f = baseline_i as f32;
+    /// Goes through a line, by blocks as long as there are letters of ASCII, and one by one where there is something else. Without a `step` all are gone
+    /// through one by one.
+    #[inline(always)]
+    fn letters(
+        &mut self,
+        text: &str,
+        font: Font,
+        line: &Line,
+        step: Option<impl Fn(usize, usize) -> (FontFace, i32, i32, usize)>,
+    ) {
+        let (bytes, mut place) = (text.as_bytes(), Place { at: 0, units: 0, before: NO_PLACE });
+        while place.at < bytes.len() {
+            let from = place.at;
+            if let Some(step) = &step {
+                let count = self.block.fill(bytes, font, &mut place, step);
+                if count > 0 {
+                    self.emit(count, line);
+                }
+            }
+            if place.at == from && self.other(text, font, line, &mut place).is_none() {
+                return;
+            }
+        }
+    }
 
-        let atlas = &mut *self.atlas;
-        let quads = &mut *self.quads;
-        let backend = &mut *self.backend;
-        let mut drawn = self.drawn;
-
-        while let Some(&b) = bytes.get(at) {
-            let idx = b.wrapping_sub(b' ');
-            if usize::from(idx) < ASCII_COUNT
-                && bytes.get(at.wrapping_add(1)).is_none_or(|&n| n < 0x80 || !may_combine_after_ascii(n))
-            {
-                let p = usize::from(idx);
-                let (face, key_base, advance, kern, next_row) = match inter {
-                    Some(inter) => {
-                        if tnum {
-                            let tab = inter.tabular.get(p).copied().unwrap_or(0);
-                            if tab != 0 {
-                                (tab_face, key_base_tab, i32::from(tab), 0, 0)
-                            } else {
-                                let w = i32::from(inter.widths.get(p).copied().unwrap_or(0));
-                                let k = i32::from(inter.kern_from_row(row_off, p));
-                                let nr = usize::from(inter.left.get(p).copied().unwrap_or(0)).wrapping_mul(cols);
-                                (plain_face, key_base_plain, w, k, nr)
-                            }
-                        } else {
-                            let w = i32::from(inter.widths.get(p).copied().unwrap_or(0));
-                            let k = i32::from(inter.kern_from_row(row_off, p));
-                            let nr = usize::from(inter.left.get(p).copied().unwrap_or(0)).wrapping_mul(cols);
-                            (plain_face, key_base_plain, w, k, nr)
-                        }
-                    }
-                    None => (FontFace::MonoRegular, key_base_plain, i32::from(MONO.width), 0, 0),
-                };
-                units = units.saturating_add(kern);
-                let scaled_pen = pen_base + units as f32 * pen_scale;
-                units = units.saturating_add(advance);
-                row_off = next_row;
-
-                if b != b' ' {
-                    let q = whole_i32(scaled_pen);
-                    let (pen_i, quarters) = if subpx { (q >> 2, (q & 3) as u8) } else { (q, 0) };
-                    let key = (u64::from(b) << 32) | key_base | (u64::from(quarters) << 4);
-                    if let Some(found) = atlas.find_fast(key, mask_age, color_age, pass) {
-                        if let Some(to) = quads.get_mut(drawn.quads) {
-                            *to = if !stretched {
-                                place_text_1x(&found, pen_i as f32, baseline_f, color)
-                            } else {
-                                place_general(
-                                    face,
-                                    advance,
-                                    &found,
-                                    [pen_i as f32, baseline_px],
-                                    size,
-                                    drawn_size,
-                                    color,
-                                )
-                            };
-                            drawn.quads = drawn.quads.wrapping_add(1);
-                        } else {
-                            drawn.quads = drawn.quads.saturating_add(1);
-                        }
-                    } else {
-                        let drawn_str = text.get(at..at.wrapping_add(1)).unwrap_or_default();
-                        match atlas.find_glyph(face, u32::from(b), drawn_str, drawn_size, quarters, backend) {
-                            Found::Drawn(found) => {
-                                if let Some(to) = quads.get_mut(drawn.quads) {
-                                    *to = if !stretched {
-                                        place_text_1x(&found, pen_i as f32, baseline_f, color)
-                                    } else {
-                                        place_general(
-                                            face,
-                                            advance,
-                                            &found,
-                                            [pen_i as f32, baseline_px],
-                                            size,
-                                            drawn_size,
-                                            color,
-                                        )
-                                    };
-                                    drawn.quads = drawn.quads.wrapping_add(1);
-                                } else {
-                                    drawn.quads = drawn.quads.saturating_add(1);
-                                }
-                            }
-                            Found::Missing => {}
-                            Found::NoRoom => drawn.left_out = drawn.left_out.saturating_add(1),
-                        }
-                    }
+    /// Draws the letters of a block.
+    #[inline(never)]
+    fn emit(&mut self, count: usize, line: &Line) {
+        let is_between = line.drawn_size <= LARGEST_BETWEEN_PIXELS;
+        self.block.place(count, line.x, line.unit, line.drawn_size, is_between);
+        let Self { atlas, backend, quads, drawn, block, .. } = self;
+        let Block { letters, faces, pens, keys, .. } = block;
+        let (now, mut at) = (atlas.now(), drawn.quads);
+        for which in 0..count {
+            let which = which & (BLOCK - 1);
+            let (Some(letter), Some(key), Some(pen)) = (letters.get(which), keys.get(which), pens.get(which)) else {
+                return;
+            };
+            let mut place = |found: &Placed| {
+                if let Some(to) = quads.get_mut(at) {
+                    *to = place_text(found, *pen, line);
                 }
                 at = at.wrapping_add(1);
+            };
+            if let Some(found) = atlas.find_fast(u64::from(*letter) << 32 | u64::from(*key), now) {
+                place(found);
                 continue;
             }
-            let Some(routed) = Routed::first_of_any(text.get(at..).unwrap_or_default(), font) else { break };
-            let kern = match inter {
-                Some(inter) if routed.place != NO_PLACE => {
-                    i32::from(inter.kern_from_row(row_off, usize::from(routed.place)))
-                }
-                _ => 0,
-            };
-            units = units.saturating_add(kern);
-            let pen = x_px + units as f32 * unit_px;
-            units = units.saturating_add(routed.advance);
-            row_off = match inter {
-                Some(inter) if routed.place != NO_PLACE => inter.row_offset(usize::from(routed.place)),
-                _ => 0,
-            };
-            if !routed.is_blank {
-                drawn = emit_general_parts(
-                    atlas,
-                    quads,
-                    backend,
-                    drawn,
-                    &routed,
-                    pen,
-                    baseline_px,
-                    baseline_f,
-                    size,
-                    drawn_size,
-                    stretched,
-                    color,
-                );
+            let face = faces.get(which).copied().unwrap_or(FontFace::InterRegular);
+            let (glyph, quarters) = (u32::from(*letter), (*key >> 4 & 3) as u8);
+            match atlas.find_glyph(face, glyph, ascii(*letter), line.drawn_size, quarters, *backend) {
+                Found::Drawn(found) => place(&found),
+                Found::Missing => {}
+                Found::NoRoom => drawn.left_out = drawn.left_out.saturating_add(1),
             }
-            at = at.wrapping_add(routed.len as usize);
         }
-        self.drawn = drawn;
+        drawn.quads = at;
     }
+
+    /// Draws what is at a place, whatever it is. Nothing if there is nothing.
+    #[inline(never)]
+    fn other(&mut self, text: &str, font: Font, line: &Line, place: &mut Place) -> Option<()> {
+        let routed = Routed::first_of_any(text.get(place.at..)?, font)?;
+        let units = place.units.saturating_add(font.kern(place.before, routed.place));
+        *place = Place {
+            at: place.at.wrapping_add(routed.len as usize),
+            units: units.saturating_add(routed.advance),
+            before: routed.place,
+        };
+        if !routed.is_blank {
+            let pen = line.x + units as f32 * line.unit;
+            self.drawn = emit_general_parts(self.atlas, self.quads, self.backend, self.drawn, &routed, pen, line);
+        }
+        Some(())
+    }
+}
+
+/// What is the same for all letters of a line, in pixels.
+struct Line {
+    x: f32,
+    baseline: f32,
+    /// The same to the nearest whole pixel.
+    whole_baseline: f32,
+    /// This is 0. See [`place_text`].
+    nothing: f32,
+    /// How large one of [`UNITS_PER_EM`] is.
+    unit: f32,
+    size: f32,
+    /// The size that text has in the atlas.
+    drawn_size: u16,
+    /// Whether it is larger than anything in the atlas.
+    is_stretched: bool,
+    color: u32,
+}
+
+/// What there is no value of.
+type Never = fn(usize, usize) -> (FontFace, i32, i32, usize);
+
+/// A character of ASCII as text.
+#[inline]
+fn ascii(letter: u8) -> &'static str {
+    const ALL: &str =
+        " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    const _: () = assert!(ALL.len() == ASCII_COUNT);
+    let at = usize::from(letter.wrapping_sub(b' '));
+    ALL.get(at..at.wrapping_add(1)).unwrap_or_default()
 }
 
 #[cold]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn emit_general_parts<const GLYPHS: usize>(
     atlas: &mut Atlas<GLYPHS>,
     quads: &mut [GlyphQuad],
@@ -432,15 +397,10 @@ fn emit_general_parts<const GLYPHS: usize>(
     mut drawn: Drawn,
     routed: &Routed<'_>,
     pen: f32,
-    baseline_px: f32,
-    baseline_f: f32,
-    size: f32,
-    text_drawn_size: u16,
-    stretched: bool,
-    color: u32,
+    line: &Line,
 ) -> Drawn {
-    let drawn_size =
-        if routed.face == FontFace::Emoji { size_in_atlas(FontFace::Emoji, size) } else { text_drawn_size };
+    let is_emoji = routed.face == FontFace::Emoji;
+    let drawn_size = if is_emoji { size_in_atlas(FontFace::Emoji, line.size) } else { line.drawn_size };
     let between = drawn_size <= LARGEST_BETWEEN_PIXELS
         && routed.face != FontFace::Emoji
         && !matches!(routed.glyph, 0x2500..=0x259f);
@@ -453,10 +413,11 @@ fn emit_general_parts<const GLYPHS: usize>(
     match atlas.find_glyph(routed.face, routed.glyph, routed.drawn, drawn_size, quarters, backend) {
         Found::Drawn(found) => {
             if let Some(to) = quads.get_mut(drawn.quads) {
-                *to = if routed.face != FontFace::Emoji && !stretched {
-                    place_text_1x(&found, whole_i32(pen) as f32, baseline_f, color)
+                *to = if !is_emoji && !line.is_stretched {
+                    place_text(&found, whole_i32(pen) as f32, line)
                 } else {
-                    place_general(routed.face, routed.advance, &found, [pen, baseline_px], size, drawn_size, color)
+                    let at = [pen, line.baseline];
+                    place_general(routed.face, routed.advance, &found, at, line.size, drawn_size, line.color)
                 };
             }
             drawn.quads = drawn.quads.saturating_add(1);
@@ -467,21 +428,32 @@ fn emit_general_parts<const GLYPHS: usize>(
     drawn
 }
 
-/// Fast-path quad placement for 1:1 non-emoji text (eliminates four saturating float-to-int conversions per glyph).
+/// Where a letter of text goes that is as large as in its picture.
 #[inline]
-fn place_text_1x(found: &RasterMetrics, pen_f: f32, baseline_f: f32, color: u32) -> GlyphQuad {
-    let slot = found.slot;
-    let border2 = BORDER.saturating_mul(2);
-    let w = slot.w.saturating_sub(border2);
-    let h = slot.h.saturating_sub(border2);
+fn place_text(found: &Placed, pen: f32, Line { whole_baseline: baseline, nothing, color, .. }: &Line) -> GlyphQuad {
+    let [x, y, w, h] = if HAS_LANES {
+        // All four at once, and so there is something to add to a size as well. A compiler that knew that this is 0 would do them one by one.
+        let mut place = found.place.map(f32::from);
+        place.iter_mut().zip([pen, *baseline, *nothing, *nothing]).for_each(|(at, more)| *at += more);
+        place
+    } else {
+        let [left, below, wide, high] = found.place.map(f32::from);
+        [pen + left, *baseline + below, wide, high]
+    };
     GlyphQuad {
-        pos: [pen_f + f32::from(found.bearing_x), baseline_f - f32::from(found.bearing_y)],
-        size: [f32::from(w), f32::from(h)],
-        uv_pos: [slot.x.saturating_add(BORDER), slot.y.saturating_add(BORDER)],
-        uv_size: [w, h],
-        color,
-        flags: if slot.kind == AtlasKind::ColorRgba { IS_COLOR } else { 0 },
+        pos: [x, y],
+        size: [w, h],
+        uv_pos: found.corner,
+        uv_size: found.size(),
+        color: *color,
+        flags: flags_of(found.kind),
     }
+}
+
+/// See [`GlyphQuad::flags`].
+#[inline]
+fn flags_of(kind: AtlasKind) -> u32 {
+    if kind == AtlasKind::ColorRgba { IS_COLOR } else { 0 }
 }
 
 /// The whole pixel before something, and how many quarters of one it is from there.
@@ -496,16 +468,14 @@ fn split_i32(at: f32) -> (i32, u8) {
 fn place_general(
     face: FontFace,
     advance: i32,
-    found: &RasterMetrics,
+    found: &Placed,
     [pen, baseline]: [f32; 2],
     size: f32,
     drawn_size: u16,
     color: u32,
 ) -> GlyphQuad {
-    let (slot, drawn_size) = (found.slot, f32::from(drawn_size));
-    let [w, h] = [slot.w, slot.h].map(|side| side.saturating_sub(BORDER.saturating_mul(2)));
-    let [wide, high, left, above] =
-        [f32::from(w), f32::from(h), f32::from(found.bearing_x), f32::from(found.bearing_y)];
+    let ([left, below, wide, high], drawn_size) = (found.place.map(f32::from), f32::from(drawn_size));
+    let above = -below;
     let (pos, size) = if face == FontFace::Emoji {
         // In the middle of its room, and no wider than that.
         let (share, room) = (size / drawn_size, advance as f32 * (size * (1.0 / UNITS_PER_EM)));
@@ -520,10 +490,10 @@ fn place_general(
     GlyphQuad {
         pos: pos.map(whole),
         size,
-        uv_pos: [slot.x, slot.y].map(|at| at.saturating_add(BORDER)),
-        uv_size: [w, h],
+        uv_pos: found.corner,
+        uv_size: found.size(),
         color,
-        flags: if slot.kind == AtlasKind::ColorRgba { IS_COLOR } else { 0 },
+        flags: flags_of(found.kind),
     }
 }
 
@@ -533,8 +503,61 @@ fn whole_i32(at: f32) -> i32 {
     (at + 0.5_f32.copysign(at)) as i32
 }
 
+/// The same as [`whole_i32`] for each of them.
+///
+/// Rust has the largest number for what is too large, and 0 for what is none. Most processors do that by themselves, and many at once, but not those of
+/// x86. There this is done with nothing but what they can do, and as elsewhere only if there is such a number.
+#[inline]
+fn whole_many(at: [f32; LANES]) -> [i32; LANES] {
+    /// Between this and twice as much there are only whole numbers, which are the lower bits.
+    const WHOLE: f32 = 8_388_608.0;
+    let far = at.map(|at| (at + 0.5_f32.copysign(at)).abs());
+    if cfg!(not(any(target_arch = "x86", target_arch = "x86_64")))
+        || !far.iter().fold(true, |all, far| all & (*far < WHOLE / 2.0))
+    {
+        return at.map(whole_i32);
+    }
+    let mut whole = far.map(|far| {
+        let nearest = (far + WHOLE) - WHOLE;
+        // What was rounded up is one too many.
+        let down = if nearest > far { nearest - 1.0 } else { nearest };
+        (down + WHOLE).to_bits().wrapping_sub(WHOLE.to_bits()) as i32
+    });
+    for (whole, at) in whole.iter_mut().zip(at) {
+        let sign = at.to_bits() as i32 >> 31;
+        *whole = (*whole ^ sign).wrapping_sub(sign);
+    }
+    whole
+}
+
 /// The nearest whole pixel.
 #[inline]
 fn whole(at: f32) -> f32 {
     whole_i32(at) as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn many_are_rounded_as_each_of_them_is() {
+        let mut bits = 0x1234_5678_u32;
+        let mut any = || {
+            bits = bits.wrapping_mul(0x915f_77f5).wrapping_add(1);
+            bits
+        };
+        for round in 0..400_000 {
+            // All there are, those that are next to a half, and those that text is at.
+            let at: [f32; LANES] = core::array::from_fn(|_| match round % 4 {
+                0 => f32::from_bits(any()),
+                1 => f32::from_bits(((any() % 20_000) as f32 * 0.5).to_bits().wrapping_add(any() % 3).wrapping_sub(1)),
+                2 => (any() % 9_000_000) as f32 - 4_500_000.0,
+                _ => (any() % 4_000_000) as f32 * 0.001 - 2_000.0,
+            });
+            assert_eq!(whole_many(at), at.map(whole_i32), "{at:?}");
+        }
+        let odd = [f32::NAN, f32::INFINITY, -0.0, 0.499_999_97, -0.5, 4_194_303.5, -4_194_304.0, f32::MIN_POSITIVE];
+        assert_eq!(whole_many(odd), odd.map(whole_i32));
+    }
 }

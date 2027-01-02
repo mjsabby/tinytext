@@ -15,8 +15,11 @@ const LOAD_NO_HINTING: i32 = 1 << 1;
 const LOAD_NO_BITMAP: i32 = 1 << 3;
 const RENDER_MODE_NORMAL: c_int = 0;
 const PIXEL_MODE_GRAY: c_uchar = 2;
-/// The parts of a letter may lie on top of each other, as they do in Inter. Where they meet there would be a seam.
+/// Has a letter drawn 4 times as large in both directions, and made smaller. It is set where the font says that parts of one lie on top of each other,
+/// as the edges would be too dark where two of them meet.
 const OUTLINE_OVERLAP: c_int = 0x40;
+/// Dots that are no larger than this, in 1/64 of a pixel, would be too small, as a few straight lines are taken for a circle.
+const SMALL: c_long = 4 * 64;
 
 #[repr(C)]
 struct Vector {
@@ -105,8 +108,8 @@ struct GlyphSlotRec {
 const _: () = {
     assert!(offset_of!(FaceRec, units_per_em) == 136 && offset_of!(FaceRec, glyph) == 152);
     assert!(offset_of!(GlyphSlotRec, bitmap) == 152 && offset_of!(GlyphSlotRec, bitmap_left) == 192);
-    assert!(offset_of!(GlyphSlotRec, outline) == 200 && offset_of!(Outline, flags) == 32);
-    assert!(size_of::<Bitmap>() == 40 && size_of::<Outline>() == 40);
+    assert!(offset_of!(GlyphSlotRec, metrics) == 48 && offset_of!(GlyphSlotRec, outline) == 200);
+    assert!(offset_of!(Outline, flags) == 32 && size_of::<Bitmap>() == 40 && size_of::<Outline>() == 40);
 };
 
 library!(FreeType, "libfreetype.so.6", {
@@ -199,14 +202,20 @@ impl Face {
             return None;
         }
         // SAFETY: The face is alive, and `FaceRec` begins as `FT_FaceRec` does.
-        let slot = NonNull::new(unsafe { (*self.face.as_ptr()).glyph })?;
-        // SAFETY: The slot belongs to the face, and `GlyphSlotRec` begins as `FT_GlyphSlotRec` does. Nobody else has it, as `self` is borrowed.
-        unsafe { (*slot.as_ptr()).outline.flags |= OUTLINE_OVERLAP };
+        let mut slot = NonNull::new(unsafe { (*self.face.as_ptr()).glyph })?;
+        {
+            // SAFETY: The slot belongs to the face, and `GlyphSlotRec` begins as `FT_GlyphSlotRec` does. Nobody else has it, as `self` is borrowed.
+            let slot = unsafe { slot.as_mut() };
+            let [w, h, ..] = slot.metrics;
+            if w.min(h) < SMALL {
+                slot.outline.flags |= OUTLINE_OVERLAP;
+            }
+        }
         // SAFETY: A glyph was loaded into the slot.
         if unsafe { (api.FT_Render_Glyph)(slot.as_ptr(), RENDER_MODE_NORMAL) } != 0 {
             return None;
         }
-        // SAFETY: As above. Nothing writes to the slot while `self` is borrowed.
+        // SAFETY: The slot belongs to the face, and `GlyphSlotRec` begins as `FT_GlyphSlotRec` does. Nothing writes to it while `self` is borrowed.
         let slot = unsafe { slot.as_ref() };
         let Bitmap { rows, width, pitch, buffer, pixel_mode, .. } = slot.bitmap;
         let (stride, rows, width) =

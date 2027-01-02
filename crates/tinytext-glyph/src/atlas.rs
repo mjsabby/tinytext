@@ -217,10 +217,49 @@ fn area(w: u16, h: u16) -> u32 {
     u32::from(w).saturating_mul(h.into())
 }
 
+/// Where a letter is in a picture and where it goes, as a quad has it: without its border, and with everything in the order that it is copied in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Placed {
+    /// How far right of the pen it begins and how far below the baseline, and how wide and high it is.
+    pub place: [i16; 4],
+    /// Its top-left corner in the picture.
+    pub corner: [u16; 2],
+    pub kind: AtlasKind,
+}
+
+impl Placed {
+    fn new(found: RasterMetrics) -> Self {
+        let AtlasSlot { kind, x, y, w, h } = found.slot;
+        // No picture is so large that a letter could be larger than this.
+        let [w, h] =
+            [w, h].map(|side| i16::try_from(side.saturating_sub(BORDER.saturating_mul(2))).unwrap_or(i16::MAX));
+        Self {
+            place: [found.bearing_x, found.bearing_y.saturating_neg(), w, h],
+            corner: [x, y].map(|at| at.saturating_add(BORDER)),
+            kind,
+        }
+    }
+
+    /// Its width and height.
+    #[inline]
+    pub fn size(&self) -> [u16; 2] {
+        let [_, _, w, h] = self.place;
+        [w as u16, h as u16]
+    }
+
+    /// How many pixels it takes, with its border.
+    #[inline]
+    fn area(&self) -> u32 {
+        // It is less than 2^15 each way, and so this is never too large.
+        let [w, h] = self.size().map(|side| u32::from(side).wrapping_add(u32::from(BORDER).wrapping_mul(2)));
+        w.wrapping_mul(h)
+    }
+}
+
 /// What is known of a letter.
 #[derive(Clone, Copy)]
 enum Known {
-    Drawn(RasterMetrics),
+    Drawn(Placed),
     Missing,
     /// There was no room for it, and how much it takes.
     NoRoom(AtlasKind, u16, u16),
@@ -243,7 +282,7 @@ const _: () = assert!(size_of::<Entry>() == 32);
 /// What came of looking for a letter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Found {
-    Drawn(RasterMetrics),
+    Drawn(Placed),
     Missing,
     NoRoom,
 }
@@ -375,7 +414,7 @@ impl<const GLYPHS: usize> Atlas<GLYPHS> {
     /// Until this is another number, what is known is right.
     fn age_of(&self, known: Known) -> u32 {
         match known {
-            Known::Drawn(RasterMetrics { slot: AtlasSlot { kind: AtlasKind::MaskR8, .. }, .. }) => self.mask.age,
+            Known::Drawn(Placed { kind: AtlasKind::MaskR8, .. }) => self.mask.age,
             Known::Drawn(_) => self.color.age,
             Known::NoRoom(AtlasKind::MaskR8, ..) => self.mask.room_age,
             Known::NoRoom(..) => self.color.room_age,
@@ -383,41 +422,27 @@ impl<const GLYPHS: usize> Atlas<GLYPHS> {
         }
     }
 
+    /// What [`Atlas::find_fast`] has to be told, which stays the same for a whole pass.
     #[inline]
-    pub(crate) fn ages(&self) -> (u32, u32, u32) {
-        (self.mask.age, self.color.age, self.pass)
+    pub(crate) fn now(&self) -> (u32, u32) {
+        (self.mask.age, self.pass)
     }
 
-    /// Fast inline probe-0 lookup for warm atlas hits (avoids enum return / stack copy in `Painter::text`).
+    /// Where a letter of text is, if it is at the first place that it may be at. Most are, and for all others there is [`Atlas::find_glyph`].
     #[inline(always)]
-    pub(crate) fn find_fast(&mut self, key: u64, mask_age: u32, color_age: u32, pass: u32) -> Option<RasterMetrics> {
-        if GLYPHS == 0 {
+    pub(crate) fn find_fast(&mut self, key: u64, (mask_age, pass): (u32, u32)) -> Option<&Placed> {
+        let at = ((key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize).checked_rem(GLYPHS)?;
+        let Entry { key: other, age, seen, known } = self.entries.get_mut(at)?;
+        let Known::Drawn(found @ Placed { kind: AtlasKind::MaskR8, .. }) = known else { return None };
+        if *other != key || *age != mask_age {
             return None;
         }
-        let at = ((key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize).checked_rem(GLYPHS)?;
-        let entry = self.entries.get(at)?;
-        if entry.key == key
-            && let Known::Drawn(metrics) = entry.known
-        {
-            let expected = if metrics.slot.kind == AtlasKind::MaskR8 { mask_age } else { color_age };
-            if entry.age == expected {
-                if entry.seen != pass {
-                    self.mark_seen(at, metrics.slot);
-                }
-                return Some(metrics);
-            }
+        if *seen != pass {
+            // The same as in `ask_first`. Much of what is on a screen is there only once.
+            *seen = pass;
+            self.mask.seen = self.mask.seen.saturating_add(found.area());
         }
-        None
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn mark_seen(&mut self, at: usize, slot: AtlasSlot) {
-        if let Some(entry) = self.entries.get_mut(at) {
-            entry.seen = self.pass;
-        }
-        let sheet = self.sheet(slot.kind);
-        sheet.seen = sheet.seen.saturating_add(area(slot.w, slot.h));
+        Some(found)
     }
 
     /// Where a letter is in the pictures. If it is in neither, it is drawn.
@@ -443,8 +468,7 @@ impl<const GLYPHS: usize> Atlas<GLYPHS> {
             if let Some(&Entry { key: other, age, seen, known }) = self.entries.get(at) {
                 if other == key {
                     if let Known::Drawn(metrics) = known {
-                        let expected =
-                            if metrics.slot.kind == AtlasKind::MaskR8 { self.mask.age } else { self.color.age };
+                        let expected = if metrics.kind == AtlasKind::MaskR8 { self.mask.age } else { self.color.age };
                         if age == expected {
                             if seen != self.pass {
                                 self.ask_first(at, known);
@@ -522,7 +546,7 @@ impl<const GLYPHS: usize> Atlas<GLYPHS> {
             lacking = if place.is_none() { Some(Known::NoRoom(kind, w, h)) } else { lacking };
             place.map(|(x, y)| AtlasSlot { kind, x, y, w, h })
         });
-        let known = found.map_or(lacking.unwrap_or(Known::Missing), Known::Drawn);
+        let known = found.map_or(lacking.unwrap_or(Known::Missing), |found| Known::Drawn(Placed::new(found)));
         let (age, seen) = (self.age_of(known), self.pass.wrapping_sub(2));
         if let Some(entry) = self.entries.get_mut(at) {
             *entry = Entry { key, age, seen, known };
@@ -568,9 +592,9 @@ impl<const GLYPHS: usize> Atlas<GLYPHS> {
             entry.seen = self.pass;
         }
         match known {
-            Known::Drawn(RasterMetrics { slot, .. }) => {
-                let sheet = self.sheet(slot.kind);
-                sheet.seen = sheet.seen.saturating_add(area(slot.w, slot.h));
+            Known::Drawn(found) => {
+                let sheet = self.sheet(found.kind);
+                sheet.seen = sheet.seen.saturating_add(found.area());
             }
             Known::NoRoom(kind, w, h) => self.sheet(kind).lack(w, h),
             Known::Missing => {}

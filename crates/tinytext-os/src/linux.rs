@@ -67,7 +67,7 @@ impl Rasterizer {
 impl Rasterize for Rasterizer {
     fn draw(&mut self, face: FontFace, cluster: &str, size_px: u16, shift: f32) -> Option<Raster<'_>> {
         // The fonts to look into, and what the system is asked for if none of them has the letter.
-        let (places, family, weight): (&[usize], &CStr, i32) = match face {
+        let (places, family, weight): (&[usize], &'static CStr, i32) = match face {
             FontFace::InterRegular => (&[0], c"sans-serif", 400),
             FontFace::InterRegularTnum => (&[1, 0], c"sans-serif", 400),
             FontFace::InterSemiBold => (&[2], c"sans-serif", 600),

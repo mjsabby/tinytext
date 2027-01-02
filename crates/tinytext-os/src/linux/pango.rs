@@ -141,9 +141,12 @@ impl Canvas {
         unsafe { slice::from_raw_parts_mut(first, len) }
     }
 
-    /// Draws a layout with its top-left corner at a place, and with nothing else in the first rows.
-    fn show(&mut self, layout: &Owned, x: f32, y: f32, rows: u16) -> Result<(), Broken> {
-        self.rows(rows).fill(0);
+    /// Draws a layout with its top-left corner at a place, and with nothing else within its bounds.
+    fn show(&mut self, layout: &Owned, x: f32, y: f32, bounds: Bounds) -> Result<(), Broken> {
+        let (stride, width) = (self.stride.max(1), usize::from(bounds.w).saturating_mul(4));
+        for row in self.rows(bounds.h).chunks_exact_mut(stride) {
+            row.get_mut(..width).unwrap_or_default().fill(0);
+        }
         let (lib, cairo) = (self.api.cairo, self.cairo.as_ptr());
         // SAFETY: All of them are alive.
         let status = unsafe {
@@ -160,6 +163,8 @@ impl Canvas {
 pub struct Pen {
     layout: Owned,
     font: Owned,
+    /// The family, the weight and the size that the layout is set in. It takes a while to look for a font.
+    set: Option<(&'static CStr, i32, u16)>,
     canvas: Canvas,
 }
 
@@ -189,12 +194,19 @@ impl Pen {
         unsafe { (pango.pango_layout_set_single_paragraph_mode)(layout.as_ptr(), 1) };
         // SAFETY: There is nothing that it needs.
         let font = unsafe { Owned::new((pango.pango_font_description_new)(), pango.pango_font_description_free) }?;
-        Ok(Self { layout, font, canvas: Canvas::new(api, SMALLEST_SIDE)? })
+        Ok(Self { layout, font, set: None, canvas: Canvas::new(api, SMALLEST_SIDE)? })
     }
 
     /// Draws text that begins `shift` pixels right of the pen, in white if it has no colours of its own. Nothing if there is no font for it, or if
     /// there is nothing to see.
-    pub fn draw(&mut self, text: &str, family: &CStr, weight: i32, size_px: u16, shift: f32) -> Option<Raster<'_>> {
+    pub fn draw(
+        &mut self,
+        text: &str,
+        family: &'static CStr,
+        weight: i32,
+        size_px: u16,
+        shift: f32,
+    ) -> Option<Raster<'_>> {
         let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
         let bounds = match self.paint(text, family, weight, size_px, shift) {
             Ok(bounds) => bounds?,
@@ -212,21 +224,25 @@ impl Pen {
     fn paint(
         &mut self,
         text: &str,
-        family: &CStr,
+        family: &'static CStr,
         weight: i32,
         size_px: u16,
         shift: f32,
     ) -> Result<Option<Bounds>, Broken> {
         let (layout, font, pango) = (self.layout.as_ptr(), self.font.as_ptr(), self.canvas.api.pango);
         let Ok(length) = c_int::try_from(text.len()) else { return Ok(None) };
-        // SAFETY: Both are alive. `family` and `text` are as long as they say, and everything is copied.
-        unsafe {
-            (pango.pango_font_description_set_family)(font, family.as_ptr());
-            (pango.pango_font_description_set_weight)(font, weight);
-            (pango.pango_font_description_set_absolute_size)(font, f64::from(size_px) * f64::from(SCALE));
-            (pango.pango_layout_set_font_description)(layout, font);
-            (pango.pango_layout_set_text)(layout, text.as_ptr().cast(), length);
+        if self.set != Some((family, weight, size_px)) {
+            // SAFETY: Both are alive. `family` is as long as it says, and everything is copied.
+            unsafe {
+                (pango.pango_font_description_set_family)(font, family.as_ptr());
+                (pango.pango_font_description_set_weight)(font, weight);
+                (pango.pango_font_description_set_absolute_size)(font, f64::from(size_px) * f64::from(SCALE));
+                (pango.pango_layout_set_font_description)(layout, font);
+            }
+            self.set = Some((family, weight, size_px));
         }
+        // SAFETY: The layout is alive. `text` is as long as it says, and is copied.
+        unsafe { (pango.pango_layout_set_text)(layout, text.as_ptr().cast(), length) };
         // SAFETY: The layout is alive.
         let unknown = unsafe { (pango.pango_layout_get_unknown_glyphs_count)(layout) };
         let mut ink = Rectangle::default();
@@ -246,7 +262,7 @@ impl Pen {
             self.canvas = Canvas::new(self.canvas.api, side.next_power_of_two()).map_err(|_| Broken)?;
         }
         let (left, above) = (shift - f32::from(bounds.left), f32::from(bounds.above) - baseline);
-        self.canvas.show(&self.layout, left, above, bounds.h)?;
+        self.canvas.show(&self.layout, left, above, bounds)?;
         Ok(Some(bounds))
     }
 }

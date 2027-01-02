@@ -3,7 +3,9 @@
 //! Measuring and drawing both go through [`clusters`], so text ends where it was said to end.
 
 use crate::generated_tables::{INTER_REGULAR, INTER_SEMI_BOLD, MONO};
-use crate::tables::{ASCII_COUNT, EmojiNode, Inter, is_blank, is_pictographic, place_of, with_accent};
+use crate::tables::{
+    ASCII_REGULAR, ASCII_SEMI_BOLD, Ascii, EmojiNode, Inter, is_blank, is_pictographic, place_of, with_accent,
+};
 use core::iter::FusedIterator;
 use core::ops::Range;
 
@@ -38,6 +40,16 @@ pub enum Font {
 }
 
 impl Font {
+    /// How much closer two letters are to each other than their widths say, or farther apart, given where they are in the tables. Nothing if either is at
+    /// [`NO_PLACE`].
+    #[inline]
+    pub(crate) fn kern(self, left: u16, right: u16) -> i32 {
+        match self.inter() {
+            Some((inter, ..)) if left != NO_PLACE && right != NO_PLACE => inter.kern(left.into(), right.into()).into(),
+            _ => 0,
+        }
+    }
+
     #[inline]
     pub(crate) fn inter(self) -> Option<(&'static Inter, [FontFace; 2], bool)> {
         match self {
@@ -86,10 +98,14 @@ impl Style {
     pub fn width(&self, text: &str) -> f32 {
         let units = match self.font {
             Font::MonoRegular => width_mono(text),
-            Font::InterRegular { tnum: false } => width_inter(text, &INTER_REGULAR, self.font),
-            Font::InterSemiBold { tnum: false } => width_inter(text, &INTER_SEMI_BOLD, self.font),
-            Font::InterRegular { tnum: true } => width_inter_tnum(text, &INTER_REGULAR, self.font),
-            Font::InterSemiBold { tnum: true } => width_inter_tnum(text, &INTER_SEMI_BOLD, self.font),
+            Font::InterRegular { tnum: false } => width_inter::<false>(text, &INTER_REGULAR, &ASCII_REGULAR, self.font),
+            Font::InterRegular { tnum: true } => width_inter::<true>(text, &INTER_REGULAR, &ASCII_REGULAR, self.font),
+            Font::InterSemiBold { tnum: false } => {
+                width_inter::<false>(text, &INTER_SEMI_BOLD, &ASCII_SEMI_BOLD, self.font)
+            }
+            Font::InterSemiBold { tnum: true } => {
+                width_inter::<true>(text, &INTER_SEMI_BOLD, &ASCII_SEMI_BOLD, self.font)
+            }
         };
         self.units(units)
     }
@@ -113,59 +129,57 @@ impl Style {
 }
 
 /// Maximum string length for which summing glyph advances in `i32` cannot overflow (`i32::MAX / 4096 > 524_000`).
-const SAFE_I32_LEN: usize = 500_000;
+pub(crate) const SAFE_I32_LEN: usize = 500_000;
 
 /// Fast width calculation for `Font::MonoRegular`: every printable ASCII byte has width `MONO.width` and no kerning.
 #[inline]
 fn width_mono(text: &str) -> i32 {
     const LO: u64 = 0x0101_0101_0101_0101;
-    const HI: u64 = 0x8080_8080_8080_8080;
-    const SPACE: u64 = LO.wrapping_mul(0x20);
     let bytes = text.as_bytes();
-    if bytes.is_empty() {
-        return 0;
-    }
     if bytes.len() > SAFE_I32_LEN {
         return width_slow_all(text, Font::MonoRegular);
     }
-    let mono_w = i32::from(MONO.width);
-    let mut at = 0_usize;
-    let mut total = 0_i32;
-    while at < bytes.len() {
-        // Scan 8 printable ASCII bytes at once via SWAR.
-        if let Some(chunk) = bytes.get(at..).and_then(<[u8]>::first_chunk::<8>) {
-            let w = u64::from_le_bytes(*chunk);
-            if ((w | w.wrapping_sub(SPACE) | w.wrapping_add(LO)) & HI) == 0 {
-                // Only commit all 8 if byte `at + 8` (if any) is ASCII, so byte `at + 7` cannot join with a trailing mark.
-                let next_ascii = bytes.get(at.wrapping_add(8)).is_none_or(|&b| b < 0x80);
-                if next_ascii {
-                    total = total.wrapping_add(mono_w.wrapping_mul(8));
-                    at = at.wrapping_add(8);
-                    continue;
-                }
-                total = total.wrapping_add(mono_w.wrapping_mul(7));
-                at = at.wrapping_add(7);
-                continue;
-            }
+    // The eight bytes from there on, with zeros after the end.
+    let eight = |at: usize| match (bytes.get(at..).and_then(<[u8]>::first_chunk), bytes.last_chunk()) {
+        (Some(eight), _) => u64::from_le_bytes(*eight),
+        (None, Some(last)) => {
+            let missing = at.wrapping_add(8).wrapping_sub(bytes.len());
+            u64::from_le_bytes(*last).checked_shr((missing as u32).wrapping_mul(8)).unwrap_or(0)
         }
-        let Some(&b) = bytes.get(at) else { break };
-        if b < 0x80 {
-            let next_non_ascii = bytes.get(at.wrapping_add(1)).is_some_and(|&n| n >= 0x80);
-            if !next_non_ascii {
-                if (b' '..=b'~').contains(&b) {
-                    total = total.wrapping_add(mono_w);
-                } else if b == b'\t' {
-                    total = total.wrapping_add(mono_w.wrapping_mul(4));
-                }
-                at = at.wrapping_add(1);
-                continue;
+        _ => bytes.iter().skip(at).rev().fold(0, |all, byte| all << 8 | u64::from(*byte)),
+    };
+    // Nearly all letters are of one width. `more` is for the others.
+    let (mut letters, mut more, mut at) = (0_usize, 0_i32, 0_usize);
+    while at < bytes.len() {
+        let from = at;
+        at = loop {
+            let all = eight(at);
+            // The lowest bit that is set is in the first byte that is not printable ASCII.
+            let others = (all | all.wrapping_sub(LO.wrapping_mul(0x20)) | all.wrapping_add(LO)) & LO.wrapping_mul(0x80);
+            if others != 0 {
+                break at.wrapping_add((others.trailing_zeros() / 8) as usize);
             }
+            at = at.wrapping_add(8);
+        };
+        let next = bytes.get(at).copied();
+        if at > from && next.is_some_and(may_combine_after_ascii) {
+            // The last one may be another letter with what comes after it.
+            at = at.wrapping_sub(1);
+        }
+        letters = letters.wrapping_add(at.wrapping_sub(from));
+        if next.is_none() {
+            break;
+        }
+        if let Some(spaces) = control_at(bytes, at) {
+            letters = letters.wrapping_add(spaces.into());
+            at = at.wrapping_add(1);
+            continue;
         }
         let Some(found) = Found::first_of_any(text.get(at..).unwrap_or_default(), Font::MonoRegular) else { break };
-        total = total.wrapping_add(found.advance);
+        more = more.wrapping_add(found.advance);
         at = at.wrapping_add(found.len as usize);
     }
-    total
+    i32::from(MONO.width).wrapping_mul(letters as i32).wrapping_add(more)
 }
 
 /// Whether a leading UTF-8 byte `>= 0x80` can start an accent, joiner, variation selector, or keycap mark that combines with a preceding ASCII byte.
@@ -174,134 +188,85 @@ pub(crate) fn may_combine_after_ascii(b: u8) -> bool {
     matches!(b, 0xCC | 0xCD | 0xE2 | 0xEF | 0xF3)
 }
 
-/// Fast width calculation for non-tabular Inter (`InterRegular` / `InterSemiBold`).
+/// How many spaces wide the control character at a place is, if there is one. A tab is four, and none of the others is seen.
 #[inline]
-fn width_inter(text: &str, inter: &'static Inter, font: Font) -> i32 {
-    let bytes = text.as_bytes();
-    if bytes.is_empty() {
-        return 0;
+fn control_at(bytes: &[u8], at: usize) -> Option<u8> {
+    match bytes.get(at..)? {
+        [0..0x20 | 0x7f, next, ..] if may_combine_after_ascii(*next) => None,
+        [b'\t', ..] => Some(4),
+        [0..0x20 | 0x7f, ..] => Some(0),
+        _ => None,
     }
-    if bytes.len() > SAFE_I32_LEN {
-        return width_slow_all(text, font);
-    }
-    let cols = usize::from(inter.columns);
-    let widths = &inter.widths;
-    let left = &inter.left;
-    let right = &inter.right;
-    let kerns = inter.kerns;
-    let steps = inter.steps;
-    let space_w = i32::from(widths.first().copied().unwrap_or(0));
-
-    let mut total = 0_i32;
-    let mut row_off = 0_usize;
-    let mut at = 0_usize;
-
-    while let Some(&b) = bytes.get(at) {
-        let idx = b.wrapping_sub(b' ');
-        if usize::from(idx) < ASCII_COUNT
-            && bytes.get(at.wrapping_add(1)).is_none_or(|&n| n < 0x80 || !may_combine_after_ascii(n))
-        {
-            let p = usize::from(idx);
-            let w = i32::from(widths.get(p).copied().unwrap_or(0));
-            let col = usize::from(right.get(p).copied().unwrap_or(0));
-            let k = kerns.get(row_off.wrapping_add(col)).and_then(|&s| steps.get(usize::from(s))).copied().unwrap_or(0);
-            total = total.wrapping_add(w).wrapping_add(i32::from(k));
-            row_off = usize::from(left.get(p).copied().unwrap_or(0)).wrapping_mul(cols);
-            at = at.wrapping_add(1);
-            continue;
-        }
-        if b < 0x80 && bytes.get(at.wrapping_add(1)).is_none_or(|&n| n < 0x80 || !may_combine_after_ascii(n)) {
-            if b == b'\t' {
-                total = total.wrapping_add(space_w.wrapping_mul(4));
-            }
-            row_off = 0;
-            at = at.wrapping_add(1);
-            continue;
-        }
-        // Fast path for curly quotes (`‘’‚‛“”„`, U+2018..=U+201E = places 263..=269) followed by non-combining byte.
-        if let Some([0xE2, 0x80, third @ 0x98..=0x9E, rest @ ..]) = bytes.get(at..)
-            && rest.first().is_none_or(|&n| n < 0x80 || !may_combine_after_ascii(n))
-        {
-            let p = 263_usize.wrapping_add(usize::from(third.wrapping_sub(0x98)));
-            let w = i32::from(widths.get(p).copied().unwrap_or(0));
-            let k = i32::from(inter.kern_from_row(row_off, p));
-            total = total.wrapping_add(w).wrapping_add(k);
-            row_off = inter.row_offset(p);
-            at = at.wrapping_add(3);
-            continue;
-        }
-        let Some(found) = Found::first_of_any(text.get(at..).unwrap_or_default(), font) else { break };
-        let k =
-            if found.place != NO_PLACE { i32::from(inter.kern_from_row(row_off, usize::from(found.place))) } else { 0 };
-        total = total.wrapping_add(found.advance).wrapping_add(k);
-        row_off = if found.place != NO_PLACE { inter.row_offset(usize::from(found.place)) } else { 0 };
-        at = at.wrapping_add(found.len as usize);
-    }
-    total
 }
 
-/// Fast width calculation for tabular Inter (`tnum: true`).
+/// Fast width calculation for Inter, in columns of figures or not.
 #[inline]
-fn width_inter_tnum(text: &str, inter: &'static Inter, font: Font) -> i32 {
+fn width_inter<const TNUM: bool>(text: &str, inter: &'static Inter, ascii: &'static Ascii, font: Font) -> i32 {
     let bytes = text.as_bytes();
-    if bytes.is_empty() {
-        return 0;
-    }
     if bytes.len() > SAFE_I32_LEN {
         return width_slow_all(text, font);
     }
-    let cols = usize::from(inter.columns);
-    let widths = &inter.widths;
-    let tabular = &inter.tabular;
-    let left = &inter.left;
-    let right = &inter.right;
-    let kerns = inter.kerns;
-    let steps = inter.steps;
-    let tab_space = tabular.first().copied().unwrap_or(0);
-    let space_w = i32::from(if tab_space != 0 { tab_space } else { widths.first().copied().unwrap_or(0) });
-
-    let mut total = 0_i32;
-    let mut row_off = 0_usize;
-    let mut at = 0_usize;
-
-    while let Some(&b) = bytes.get(at) {
-        let idx = b.wrapping_sub(b' ');
-        if usize::from(idx) < ASCII_COUNT
-            && bytes.get(at.wrapping_add(1)).is_none_or(|&n| n < 0x80 || !may_combine_after_ascii(n))
-        {
-            let p = usize::from(idx);
-            let tab = tabular.get(p).copied().unwrap_or(0);
-            if tab != 0 {
-                total = total.wrapping_add(i32::from(tab));
-                row_off = 0;
+    let letter_at = |at: usize| bytes.get(at).and_then(|byte| ascii.letters.get(usize::from(byte.wrapping_sub(b' '))));
+    // Where a letter of ASCII is in the tables, if it is kerned.
+    let kerned = |at: usize| match (letter_at(at), bytes.get(at)) {
+        (Some(letter), Some(byte)) if !TNUM || letter.tabular == 0 => u16::from(byte.wrapping_sub(b' ')),
+        _ => NO_PLACE,
+    };
+    let space =
+        ascii.letters.first().map_or(0, |space| if TNUM && space.tabular != 0 { space.tabular } else { space.width });
+    let space = i32::from(space);
+    // `before` is where the letter before `at` is in the tables.
+    let (mut total, mut before, mut at) = (0_i32, NO_PLACE, 0_usize);
+    while at < bytes.len() {
+        let (from, so_far) = (at, total);
+        let (mut without_last, mut row) = (total, 0_usize);
+        // The first letter may come after something that is not ASCII. The others are after one that is.
+        total = total.wrapping_add(font.kern(before, kerned(at)));
+        for byte in bytes.get(at..).unwrap_or_default() {
+            let Some(letter) = ascii.letters.get(usize::from(byte.wrapping_sub(b' '))) else { break };
+            without_last = total;
+            if TNUM && letter.tabular != 0 {
+                (total, row) = (total.wrapping_add(letter.tabular.into()), 0);
             } else {
-                let w = i32::from(widths.get(p).copied().unwrap_or(0));
-                let col = usize::from(right.get(p).copied().unwrap_or(0));
-                let k =
-                    kerns.get(row_off.wrapping_add(col)).and_then(|&s| steps.get(usize::from(s))).copied().unwrap_or(0);
-                total = total.wrapping_add(w).wrapping_add(i32::from(k));
-                row_off = usize::from(left.get(p).copied().unwrap_or(0)).wrapping_mul(cols);
+                total = total.wrapping_add(ascii.kern(row, letter)).wrapping_add(letter.width.into());
+                row = letter.row.into();
             }
             at = at.wrapping_add(1);
-            continue;
         }
-        if b < 0x80 && bytes.get(at.wrapping_add(1)).is_none_or(|&n| n < 0x80 || !may_combine_after_ascii(n)) {
-            if b == b'\t' {
-                total = total.wrapping_add(space_w.wrapping_mul(4));
+        let Some(next) = bytes.get(at) else { break };
+        if at > from && *next >= 0x80 && may_combine_after_ascii(*next) {
+            // The last one may be another letter with what comes after it.
+            (total, at) = (without_last, at.wrapping_sub(1));
+        }
+        if at > from {
+            before = kerned(at.wrapping_sub(1));
+        } else {
+            total = so_far;
+        }
+        // Curly quotes (`‘’‚‛“”„`, U+2018..=U+201E) are next to each other in the tables, and are the most frequent ones but ASCII.
+        let (place, width, len) = match bytes.get(at..) {
+            Some([0xe2, 0x80, third @ 0x98..=0x9e, rest @ ..])
+                if rest.first().is_none_or(|next| *next < 0x80 || !may_combine_after_ascii(*next)) =>
+            {
+                let place = CURLY_QUOTES.wrapping_add(u16::from(third.wrapping_sub(0x98)));
+                (place, inter.widths.get(usize::from(place)).copied().unwrap_or(0).into(), 3)
             }
-            row_off = 0;
-            at = at.wrapping_add(1);
-            continue;
-        }
-        let Some(found) = Found::first_of_any(text.get(at..).unwrap_or_default(), font) else { break };
-        let k =
-            if found.place != NO_PLACE { i32::from(inter.kern_from_row(row_off, usize::from(found.place))) } else { 0 };
-        total = total.wrapping_add(found.advance).wrapping_add(k);
-        row_off = if found.place != NO_PLACE { inter.row_offset(usize::from(found.place)) } else { 0 };
-        at = at.wrapping_add(found.len as usize);
+            _ => match control_at(bytes, at) {
+                Some(spaces) => (NO_PLACE, space.wrapping_mul(spaces.into()), 1),
+                None => {
+                    let Some(found) = Found::first_of_any(text.get(at..).unwrap_or_default(), font) else { break };
+                    (found.place, found.advance, found.len as usize)
+                }
+            },
+        };
+        total = total.wrapping_add(font.kern(before, place)).wrapping_add(width);
+        (before, at) = (place, at.wrapping_add(len));
     }
     total
 }
+
+/// Where the first of `‘’‚‛“”„` is in the tables.
+const CURLY_QUOTES: u16 = 263;
 
 #[cold]
 #[inline(never)]
@@ -565,11 +530,7 @@ impl<'t> Found<'t> {
 
     #[inline]
     fn kern(&self, next: &Self, font: Font) -> i32 {
-        if self.place != NO_PLACE && next.place != NO_PLACE && self.face == next.face {
-            font.inter().map_or(0, |(inter, ..)| inter.kern(usize::from(self.place), usize::from(next.place)).into())
-        } else {
-            0
-        }
+        if self.face == next.face { font.kern(self.place, next.place) } else { 0 }
     }
 }
 
@@ -878,9 +839,13 @@ mod tests {
     /// Lines are broken between grapheme clusters, so no cluster may go across from one to the next.
     #[test]
     fn clusters_are_within_letters_whatever_the_text() {
-        const PARTS: [&str; 32] = [
+        const PARTS: [&str; 36] = [
             "a",
             "AV",
+            "“",
+            "T",
+            "let x = 12;",
+            "\n",
             " ",
             "1",
             "#",

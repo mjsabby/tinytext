@@ -152,8 +152,10 @@ impl TileUpload<'_> {
 struct Uploads {
     /// Where each goes, and where its pixels begin.
     tiles: Vec<(AtlasSlot, usize)>,
-    /// Those of all tiles. This only gets larger, so that nothing is allocated after a while.
+    /// Those of all tiles, and then whatever was there before. This only gets larger, so that nothing is allocated after a while.
     pixels: Vec<u8>,
+    /// How many bytes of that are taken.
+    taken: usize,
     /// Whether all of this was given away already.
     is_drained: bool,
 }
@@ -162,25 +164,24 @@ impl Uploads {
     fn forget_drained(&mut self) {
         if std::mem::take(&mut self.is_drained) {
             self.tiles.clear();
-            self.pixels.clear();
+            self.taken = 0;
         }
     }
 
     /// Queues what is in a slot.
     fn push(&mut self, slot: AtlasSlot, raster: &Raster<'_>) {
         self.forget_drained();
-        let start = self.pixels.len();
-        let tile = TileUpload { slot, pixels: &[] };
+        let (start, tile) = (self.taken, TileUpload { slot, pixels: &[] });
         let row = tile.bytes_per_row() as usize;
-        self.pixels.resize(start.saturating_add(row.saturating_mul(slot.h.into())), 0);
+        self.taken = start.saturating_add(row.saturating_mul(slot.h.into()));
         self.tiles.push((slot, start));
-        let size = if slot.kind == AtlasKind::MaskR8 { 1 } else { 4 };
-        let (border, width) = (usize::from(BORDER).saturating_mul(size), usize::from(raster.bounds.w));
-        let rows = self.pixels.get_mut(start..).unwrap_or_default().chunks_exact_mut(row.max(1));
-        let inside = rows.skip(BORDER.into()).take(raster.bounds.h.into());
-        for (to, from) in inside.zip(raster.pixels.chunks(raster.stride.max(1))) {
-            let to = to.get_mut(border..).and_then(|to| to.get_mut(..width.saturating_mul(size)));
-            copy_row(to.unwrap_or_default(), slot.kind, from, raster.format);
+        if self.pixels.len() < self.taken {
+            self.pixels.resize(self.taken, 0);
+        }
+        let to = self.pixels.get_mut(start..self.taken).unwrap_or_default();
+        match slot.kind {
+            AtlasKind::MaskR8 => write_tile::<1>(to, row, slot.kind, raster),
+            AtlasKind::ColorRgba => write_tile::<4>(to, row, slot.kind, raster),
         }
     }
 
@@ -201,7 +202,7 @@ impl Uploads {
         self.forget_drained();
         self.tiles.retain(|(slot, _)| slot.kind != kind);
         if self.tiles.is_empty() {
-            self.pixels.clear();
+            self.taken = 0;
         }
     }
 
@@ -216,30 +217,46 @@ impl Uploads {
     }
 }
 
+/// Writes all of a tile, whatever was there before: a letter, and the clear pixels around it, each of `SIZE` bytes.
+fn write_tile<const SIZE: usize>(to: &mut [u8], row: usize, kind: AtlasKind, raster: &Raster<'_>) {
+    const { assert!(BORDER == 1, "there is one pixel on each side") };
+    let mut rows = to.chunks_exact_mut(row.max(1));
+    rows.next().unwrap_or_default().fill(0);
+    for (to, from) in rows.by_ref().zip(raster.pixels.chunks(raster.stride.max(1))).take(raster.bounds.h.into()) {
+        let Some((first, rest)) = to.split_first_chunk_mut::<SIZE>() else { return };
+        let Some((inside, last)) = rest.split_last_chunk_mut::<SIZE>() else { return };
+        (*first, *last) = ([0; SIZE], [0; SIZE]);
+        copy_row(inside, kind, from, raster.format);
+    }
+    rows.for_each(|to| to.fill(0));
+}
+
 /// Copies as many pixels as there is room for.
 // `as_chunks` is slower: https://github.com/rust-lang/rust/issues/165050
 #[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
 fn copy_row(to: &mut [u8], kind: AtlasKind, from: &[u8], format: Format) {
-    /// The same pixel as red, green, blue and alpha.
-    fn colors(pixel: &[u8], format: Format) -> Option<[u8; 4]> {
-        let pixel = pixel.try_into().ok()?;
-        let Format::Argb32 = format else { return Some(pixel) };
-        let [a, r, g, b] = u32::from_ne_bytes(pixel).to_be_bytes();
-        Some([r, g, b, a])
-    }
     match (kind, format) {
         (AtlasKind::MaskR8, Format::Coverage) | (AtlasKind::ColorRgba, Format::Rgba) => {
             to.iter_mut().zip(from).for_each(|(to, from)| *to = *from);
         }
         (AtlasKind::ColorRgba, Format::Argb32) => {
             for (to, from) in to.chunks_exact_mut(4).zip(from.chunks_exact(4)) {
-                to.copy_from_slice(&colors(from, format).unwrap_or_default());
+                // Red and blue change places. Written like this, many are done at once: with a pattern for the four bytes they are not.
+                let argb = u32::from_ne_bytes(from.try_into().unwrap_or_default());
+                let abgr = argb & 0xff00_ff00 | argb.rotate_left(16) & 0x00ff_00ff;
+                to.copy_from_slice(&abgr.to_le_bytes());
             }
         }
         // Text has the colour that it is drawn with, and only its shape is kept.
-        (AtlasKind::MaskR8, Format::Rgba | Format::Argb32) => {
+        (AtlasKind::MaskR8, Format::Argb32) => {
             for (to, from) in to.iter_mut().zip(from.chunks_exact(4)) {
-                [_, _, _, *to] = colors(from, format).unwrap_or_default();
+                [*to, ..] = u32::from_ne_bytes(from.try_into().unwrap_or_default()).to_be_bytes();
+            }
+        }
+        (AtlasKind::MaskR8, Format::Rgba) => {
+            for (to, from) in to.iter_mut().zip(from.chunks_exact(4)) {
+                let [.., alpha]: [u8; 4] = from.try_into().unwrap_or_default();
+                *to = alpha;
             }
         }
         (AtlasKind::ColorRgba, Format::Coverage) => {

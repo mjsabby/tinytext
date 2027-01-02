@@ -14,5 +14,9 @@ categories = ["text-processing", "gui", "rendering", "wasm", "no-std::no-alloc"]
 tinytext-layout = { version = "0.1.0", path = "../tinytext-layout" }
 unicode-segmentation = "1.12"
 
+[[bench]]
+name = "speed"
+harness = false
+
 [lints]
 workspace = true
