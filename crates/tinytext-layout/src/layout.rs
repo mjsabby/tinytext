@@ -1,7 +1,7 @@
 //! Breaking text into lines, and putting those below each other.
 
-use crate::breaks::{SOFT_HYPHEN, breaks, is_line_break, is_space};
-use crate::letters::{last_place, letter_end};
+use crate::breaks::{Break, BreakKind, Breaks, SOFT_HYPHEN, is_line_break, is_space};
+use crate::letters::{last_place_within, letter_end, letter_start};
 use crate::{Extent, Measure, Rect};
 #[cfg(feature = "alloc")]
 use alloc::string::String;
@@ -308,6 +308,17 @@ fn align_share(align: Align) -> f32 {
     }
 }
 
+/// What is known about a line at the moment it ends.
+#[derive(Clone, Copy)]
+struct LineEnd {
+    end: usize,
+    ending: Ending,
+    hyphen: f32,
+    known_width: Option<f32>,
+    trailing_space: Option<f32>,
+    run_hint: usize,
+}
+
 /// Receives lines as they are laid out.
 trait Sink<'a, M: Measure + ?Sized + 'a>
 where
@@ -319,7 +330,7 @@ where
 
     fn needs_last_line(&self, len: usize) -> bool;
 
-    fn end_line(&mut self, text: Text<'a, M>, end: usize, ending: Ending, hyphen: f32) -> ControlFlow<Self::Break>;
+    fn end_line(&mut self, text: Text<'a, M>, ended: LineEnd) -> ControlFlow<Self::Break>;
 }
 
 /// A layout that lines are being put into.
@@ -331,6 +342,8 @@ struct Page<'l> {
     own: Extent,
     /// How wide a single space is in that style, once it has been measured.
     space: OnceCell<f32>,
+    last_end: usize,
+    last_ending: Option<Ending>,
 }
 
 #[cfg(feature = "alloc")]
@@ -347,38 +360,77 @@ where
 
     #[inline]
     fn needs_last_line(&self, len: usize) -> bool {
-        self.layout.lines.last().is_none_or(|line| line.ending == Ending::Break || line.range.end < len)
+        self.last_ending.is_none_or(|ending| ending == Ending::Break || self.last_end < len)
     }
 
-    fn end_line(&mut self, text: Text<'a, M>, end: usize, ending: Ending, hyphen: f32) -> ControlFlow<Self::Break> {
-        let start = self.layout.lines.last().map_or(0, |line| line.range.end);
+    #[inline]
+    fn end_line(&mut self, text: Text<'a, M>, ended: LineEnd) -> ControlFlow<Self::Break> {
+        let LineEnd { end, ending, hyphen, known_width, trailing_space, run_hint } = ended;
+        let start = self.last_end;
         let unbroken = if ending == Ending::Break { text.unbroken(start..end) } else { end };
         let (line, first) = (self.layout.lines.len(), self.layout.pieces.len());
         let (mut x, mut extent) = (0.0, self.own);
         if text.runs.is_empty() {
+            let baseline = self.layout.height + extent.above;
             if start < unbroken {
-                let width = text.measure.width(text.part(start..unbroken), text.style);
+                let width = known_width.unwrap_or_else(|| text.measure.width(text.part(start..unbroken), text.style));
                 self.layout.pieces.push(Piece {
                     range: start..unbroken,
                     run: None,
                     line,
                     x: 0.0,
-                    baseline: 0.0,
+                    baseline,
                     width,
                     is_hyphen: false,
                 });
                 x = width;
             }
-        } else {
-            for Part { range, run, style, before, after } in text.parts(start..unbroken) {
-                x += if range.start > start { before } else { 0.0 };
-                if run.is_some() {
-                    extent = extent.and(text.measure.extent(style));
-                }
-                let width = text.measure.width(text.part(range.clone()), style) + after;
-                self.layout.pieces.push(Piece { range, run, line, x, baseline: 0.0, width, is_hyphen: false });
-                x += width;
+            if hyphen > 0.0 {
+                self.layout.pieces.push(Piece {
+                    range: end..end,
+                    run: None,
+                    line,
+                    x,
+                    baseline,
+                    width: hyphen,
+                    is_hyphen: true,
+                });
+                x += hyphen;
             }
+            let spaces =
+                || trailing_space.unwrap_or_else(|| text.spaces_plain(text.trimmed(start..end)..unbroken, &self.space));
+            let beyond = match (ending, self.room) {
+                (Ending::Wrap, _) => spaces(),
+                (_, Some(room)) if x > room => (x - room).min(spaces()),
+                _ => 0.0,
+            };
+            let Layout { lines, pieces, width, height } = &mut *self.layout;
+            let line_width = x - beyond;
+            let line_height = extent.above + extent.below;
+            lines.push(Line {
+                range: start..end,
+                pieces: first..pieces.len(),
+                ending,
+                x: 0.0,
+                y: *height,
+                width: line_width,
+                height: line_height,
+                baseline,
+            });
+            *height += line_height;
+            *width = width.max(line_width);
+            self.last_end = end;
+            self.last_ending = Some(ending);
+            return ControlFlow::Continue(());
+        }
+        for Part { range, run, style, before, after } in text.parts_from(start..unbroken, run_hint) {
+            x += if range.start > start { before } else { 0.0 };
+            if run.is_some() {
+                extent = extent.and(text.measure.extent(style));
+            }
+            let width = text.measure.width(text.part(range.clone()), style) + after;
+            self.layout.pieces.push(Piece { range, run, line, x, baseline: 0.0, width, is_hyphen: false });
+            x += width;
         }
         if hyphen > 0.0 {
             let run = self.layout.pieces.last().and_then(|piece| piece.run);
@@ -386,7 +438,10 @@ where
             self.layout.pieces.push(Piece { range, run, line, x, baseline: 0.0, width, is_hyphen: true });
             x += hyphen;
         }
-        let spaces = || text.spaces(text.trimmed(start..end)..unbroken, start, &self.space);
+        let spaces = || {
+            trailing_space
+                .unwrap_or_else(|| text.spaces_from(text.trimmed(start..end)..unbroken, start, &self.space, run_hint))
+        };
         // Where the text goes on in the next line, spaces do not count at all. Elsewhere they do as long as there is room for them.
         let beyond = match (ending, self.room) {
             (Ending::Wrap, _) => spaces(),
@@ -395,21 +450,25 @@ where
         };
         let Layout { lines, pieces, width, height } = &mut *self.layout;
         let baseline = *height + extent.above;
-        for piece in pieces.iter_mut().skip(first) {
+        for piece in pieces.get_mut(first..).unwrap_or_default() {
             piece.baseline = baseline;
         }
+        let line_width = x - beyond;
+        let line_height = extent.above + extent.below;
         lines.push(Line {
             range: start..end,
             pieces: first..pieces.len(),
             ending,
             x: 0.0,
             y: *height,
-            width: x - beyond,
-            height: extent.above + extent.below,
+            width: line_width,
+            height: line_height,
             baseline,
         });
-        *height += extent.above + extent.below;
-        *width = width.max(x - beyond);
+        *height += line_height;
+        *width = width.max(line_width);
+        self.last_end = end;
+        self.last_ending = Some(ending);
         ControlFlow::Continue(())
     }
 }
@@ -446,7 +505,8 @@ where
         self.last_ending.is_none_or(|ending| ending == Ending::Break || self.last_end < len)
     }
 
-    fn end_line(&mut self, text: Text<'a, M>, end: usize, ending: Ending, hyphen: f32) -> ControlFlow<Self::Break> {
+    fn end_line(&mut self, text: Text<'a, M>, ended: LineEnd) -> ControlFlow<Self::Break> {
+        let LineEnd { end, ending, hyphen, known_width, trailing_space, run_hint } = ended;
         let start = self.last_end;
         let unbroken = if ending == Ending::Break { text.unbroken(start..end) } else { end };
         let line_index = self.line_index;
@@ -454,16 +514,16 @@ where
 
         let (x, extent, count, plain_width) = if text.runs.is_empty() {
             let (text_width, text_count) = if start < unbroken {
-                (text.measure.width(text.part(start..unbroken), text.style), 1_usize)
+                (known_width.unwrap_or_else(|| text.measure.width(text.part(start..unbroken), text.style)), 1_usize)
             } else {
                 (0.0, 0_usize)
             };
             let has_hyphen = hyphen > 0.0;
             let x = if has_hyphen { text_width + hyphen } else { text_width };
-            (x, self.own, text_count.saturating_add(usize::from(has_hyphen)), text_width)
+            (x, self.own, text_count.wrapping_add(usize::from(has_hyphen)), text_width)
         } else {
             let (mut x, mut extent, mut count) = (0.0_f32, self.own, 0_usize);
-            for Part { range, run, style, before, after } in text.parts(start..unbroken) {
+            for Part { range, run, style, before, after } in text.parts_from(start..unbroken, run_hint) {
                 x += if range.start > start { before } else { 0.0 };
                 if run.is_some() {
                     extent = extent.and(text.measure.extent(style));
@@ -478,7 +538,10 @@ where
             (x, extent, count, 0.0)
         };
 
-        let spaces = || text.spaces(text.trimmed(start..end)..unbroken, start, &self.space);
+        let spaces = || {
+            trailing_space
+                .unwrap_or_else(|| text.spaces_from(text.trimmed(start..end)..unbroken, start, &self.space, run_hint))
+        };
         let beyond = match (ending, self.room) {
             (Ending::Wrap, _) => spaces(),
             (_, Some(room)) if x > room => (x - room).min(spaces()),
@@ -517,7 +580,7 @@ where
                     at: start,
                     end,
                     unbroken,
-                    next_run: text.runs.partition_point(|run| run.range.end <= start),
+                    next_run: advance_run(text.runs, run_hint, start),
                     line: line_index,
                     line_x,
                     x: 0.0,
@@ -575,15 +638,24 @@ where
         self.last_ending.is_none_or(|ending| ending == Ending::Break || self.last_end < len)
     }
 
-    fn end_line(&mut self, text: Text<'a, M>, end: usize, ending: Ending, hyphen: f32) -> ControlFlow<Self::Break> {
+    fn end_line(&mut self, text: Text<'a, M>, ended: LineEnd) -> ControlFlow<Self::Break> {
+        let LineEnd { end, ending, hyphen, known_width, run_hint, .. } = ended;
         let start = self.last_end;
         let unbroken = if ending == Ending::Break { text.unbroken(start..end) } else { end };
-        let x = text.width(start..unbroken, start) + hyphen;
+        let x = known_width.unwrap_or_else(|| text.width_from(start..unbroken, start, run_hint)) + hyphen;
         self.width = self.width.max(x);
         self.last_end = end;
         self.last_ending = Some(ending);
         ControlFlow::Continue(())
     }
+}
+
+#[inline]
+fn advance_run<S>(runs: &[Run<S>], mut idx: usize, at: usize) -> usize {
+    while runs.get(idx).is_some_and(|run| run.range.end <= at) {
+        idx = idx.wrapping_add(1);
+    }
+    idx
 }
 
 /// What of a run is in some part of the text.
@@ -622,7 +694,14 @@ impl<'a, M: Measure + ?Sized> Text<'a, M> {
         layout.lines.clear();
         layout.pieces.clear();
         (layout.width, layout.height) = (0.0, 0.0);
-        let mut page = Page { layout, room: width, own: self.measure.extent(self.style), space: OnceCell::new() };
+        let mut page = Page {
+            layout,
+            room: width,
+            own: self.measure.extent(self.style),
+            space: OnceCell::new(),
+            last_end: 0,
+            last_ending: None,
+        };
         match self.lay_out_to(width, &mut page) {
             ControlFlow::Continue(()) => {}
             ControlFlow::Break(never) => match never {},
@@ -680,20 +759,24 @@ impl<'a, M: Measure + ?Sized> Text<'a, M> {
             Some(room) => self.fill(room, sink)?,
             None => self.fill_endless(sink)?,
         }
-        // There is another line after a line break at the end.
-        if sink.needs_last_line(self.text.len()) {
-            sink.end_line(*self, self.text.len(), Ending::Text, 0.0)?;
-        }
         ControlFlow::Continue(())
     }
 
     /// How wide the longest word is: in less room than that, a word has to be broken.
     pub fn longest_word(&self) -> f32 {
-        let (mut from, mut longest) = (0, 0.0_f32);
-        for end in breaks(self.text) {
-            let shown = self.trimmed(from..end);
-            let hyphen = if shown < end { 0.0 } else { self.hyphen_at(end) };
-            longest = longest.max(self.width(from..shown, from) + hyphen);
+        let (mut from, mut longest, mut run_idx) = (0_usize, 0.0_f32, 0_usize);
+        let mut it = Breaks::new(self.text);
+        while let Some(Break { shown, end, kind }) = it.next_break() {
+            run_idx = advance_run(self.runs, run_idx, from);
+            let (shown, hyphen) = match kind {
+                BreakKind::SingleSpace | BreakKind::HardBreak | BreakKind::Plain => (shown, 0.0),
+                BreakKind::Other => {
+                    let s = self.trimmed(from..end);
+                    let h = if s < end { 0.0 } else { self.hyphen_at_from(end, run_idx) };
+                    (s, h)
+                }
+            };
+            longest = longest.max(self.width_from(from..shown, from, run_idx) + hyphen);
             from = end;
         }
         longest
@@ -761,17 +844,20 @@ impl<'a, M: Measure + ?Sized> Text<'a, M> {
         self.unbroken(line.range.clone())
     }
 
-    /// The parts of the text in different styles within a range.
-    fn parts(&self, range: Range<usize>) -> impl Iterator<Item = Part<'a, M::Style>> + use<'a, M> {
+    /// The parts of the text in different styles within a range, starting from a monotonic run cursor `start_run`.
+    #[inline]
+    fn parts_from(
+        &self,
+        range: Range<usize>,
+        start_run: usize,
+    ) -> impl Iterator<Item = Part<'a, M::Style>> + use<'a, M> {
         let (Self { style, runs, .. }, Range { start: mut at, end }) = (*self, range);
-        let mut next = runs.partition_point(|run| run.range.end <= at);
+        let mut next = advance_run(runs, start_run, at);
         iter::from_fn(move || {
             if at >= end {
                 return None;
             }
-            while runs.get(next).is_some_and(|run| run.range.end <= at) {
-                next = next.saturating_add(1);
-            }
+            next = advance_run(runs, next, at);
             let from = at;
             match runs.get(next) {
                 Some(run) if run.range.start <= from => {
@@ -797,30 +883,99 @@ impl<'a, M: Measure + ?Sized> Text<'a, M> {
         if self.runs.is_empty() {
             return self.measure.width(self.part(range), self.style);
         }
+        let next = self.runs.partition_point(|run| run.range.end <= range.start);
+        self.width_from(range, start, next)
+    }
+
+    /// Measures a part of the text in a line that begins at `start`, starting from monotonic run cursor `run_hint`.
+    #[inline]
+    fn width_from(&self, range: Range<usize>, start: usize, run_hint: usize) -> f32 {
+        if range.is_empty() {
+            return 0.0;
+        }
+        if self.runs.is_empty() {
+            return self.measure.width(self.part(range), self.style);
+        }
+        let next = advance_run(self.runs, run_hint, range.start);
+        match self.runs.get(next) {
+            None => self.measure.width(self.part(range), self.style),
+            Some(run) if range.end <= run.range.start => self.measure.width(self.part(range), self.style),
+            Some(run) if run.range.start <= range.start && range.end <= run.range.end => {
+                let before = if range.start == run.range.start && range.start > start { run.before } else { 0.0 };
+                let after = if range.end == run.range.end { run.after } else { 0.0 };
+                before + self.measure.width(self.part(range), &run.style) + after
+            }
+            Some(_) => self.width_from_multi(range, start, next),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn width_from_multi(&self, range: Range<usize>, start: usize, run_hint: usize) -> f32 {
         let wide = |part: Part<'_, M::Style>| {
             let before = if part.range.start > start { part.before } else { 0.0 };
             before + self.measure.width(self.part(part.range), part.style) + part.after
         };
-        self.parts(range).map(wide).sum()
+        self.parts_from(range, run_hint).map(wide).sum()
     }
 
-    /// Measures the spaces after a word. That is a single one most often, which is as wide as all others and is measured only once.
-    fn spaces(&self, range: Range<usize>, start: usize, space: &OnceCell<f32>) -> f32 {
-        let is_usual = self.text.as_bytes().get(range.clone()) == Some(b" ");
-        if is_usual && (self.runs.is_empty() || self.parts(range.clone()).all(|part| part.run.is_none())) {
+    /// Measures spaces in single-style text.
+    #[inline]
+    fn spaces_plain(&self, range: Range<usize>, space: &OnceCell<f32>) -> f32 {
+        if range.is_empty() {
+            return 0.0;
+        }
+        if self.text.as_bytes().get(range.clone()) == Some(b" ") {
             return *space.get_or_init(|| self.measure.width(" ", self.style));
         }
-        self.width(range, start)
+        self.measure.width(self.part(range), self.style)
     }
 
-    /// What the hyphen takes that shows if the text is broken at a place. Nothing if there is no soft hyphen.
-    fn hyphen_at(&self, end: usize) -> f32 {
+    /// Measures the spaces after a word, using a monotonic run cursor `run_hint`.
+    #[inline]
+    fn spaces_from(&self, range: Range<usize>, start: usize, space: &OnceCell<f32>, run_hint: usize) -> f32 {
+        if range.is_empty() {
+            return 0.0;
+        }
+        if self.runs.is_empty() {
+            return self.spaces_plain(range, space);
+        }
+        let is_usual = self.text.as_bytes().get(range.clone()) == Some(b" ");
+        if is_usual {
+            let r = advance_run(self.runs, run_hint, range.start);
+            if self.runs.get(r).is_none_or(|run| run.range.start >= range.end) {
+                return *space.get_or_init(|| self.measure.width(" ", self.style));
+            }
+        }
+        self.width_from(range, start, run_hint)
+    }
+
+    /// What the hyphen takes that shows if the text is broken at a place, for single-style text.
+    #[inline]
+    fn hyphen_at_plain(&self, end: usize) -> f32 {
         if end >= self.text.len() || !self.part(0..end).ends_with(SOFT_HYPHEN) {
             return 0.0;
         }
-        self.parts(end.saturating_sub(SOFT_HYPHEN.len_utf8())..end)
-            .map(|part| self.measure.width(HYPHEN, part.style))
-            .sum()
+        self.measure.width(HYPHEN, self.style)
+    }
+
+    /// What the hyphen takes that shows if the text is broken at a place, using monotonic run cursor `run_hint`.
+    #[inline]
+    fn hyphen_at_from(&self, end: usize, run_hint: usize) -> f32 {
+        if end >= self.text.len() || !self.part(0..end).ends_with(SOFT_HYPHEN) {
+            return 0.0;
+        }
+        let from = end.saturating_sub(SOFT_HYPHEN.len_utf8());
+        if self.runs.is_empty() {
+            return self.measure.width(HYPHEN, self.style);
+        }
+        self.parts_from(from..end, run_hint).map(|part| self.measure.width(HYPHEN, part.style)).sum()
+    }
+
+    #[cfg(test)]
+    fn hyphen_at(&self, end: usize) -> f32 {
+        let next = self.runs.partition_point(|run| run.range.end <= end.saturating_sub(SOFT_HYPHEN.len_utf8()));
+        self.hyphen_at_from(end, next)
     }
 
     /// How far to the right a place in a line is. Letters are fitted to the one after them, so that one has a say in where it begins.
@@ -837,115 +992,456 @@ impl<'a, M: Measure + ?Sized> Text<'a, M> {
     fn fill_endless<S: Sink<'a, M>>(&self, sink: &mut S) -> ControlFlow<S::Break> {
         // Hard breaks are `\n`..=`\r`, U+0085 (`C2 85`), U+2028 (`E2 80 A8`), and U+2029 (`E2 80 A9`), with `\r\n` as one.
         let bytes = self.text.as_bytes();
-        let mut at = 0_usize;
+        let (mut at, mut line_start, mut run_hint) = (0_usize, 0_usize, 0_usize);
         while let Some(rest) = bytes.get(at..) {
             let skip = next_line_break_candidate(rest);
-            at = at.saturating_add(skip);
+            at = at.wrapping_add(skip);
             match bytes.get(at..) {
-                Some([b'\r', b'\n', ..]) => at = at.saturating_add(2),
-                Some([b'\n'..=b'\r', ..]) => at = at.saturating_add(1),
-                Some([0xC2, 0x85, ..]) => at = at.saturating_add(2),
-                Some([0xE2, 0x80, 0xA8 | 0xA9, ..]) => at = at.saturating_add(3),
+                Some([b'\r', b'\n', ..]) => at = at.wrapping_add(2),
+                Some([b'\n'..=b'\r', ..]) => at = at.wrapping_add(1),
+                Some([0xC2, 0x85, ..]) => at = at.wrapping_add(2),
+                Some([0xE2, 0x80, 0xA8 | 0xA9, ..]) => at = at.wrapping_add(3),
                 Some([0xC2, ..]) => {
-                    at = at.saturating_add(2);
+                    at = at.wrapping_add(2);
                     continue;
                 }
                 Some([0xE2, ..]) => {
-                    at = at.saturating_add(3);
+                    at = at.wrapping_add(3);
                     continue;
                 }
                 Some([_, ..]) => {
-                    at = at.saturating_add(1);
+                    at = at.wrapping_add(1);
                     continue;
                 }
                 _ => break,
             }
-            sink.end_line(*self, at, Ending::Break, 0.0)?;
+            if !self.runs.is_empty() {
+                run_hint = advance_run(self.runs, run_hint, line_start);
+            }
+            sink.end_line(
+                *self,
+                LineEnd {
+                    end: at,
+                    ending: Ending::Break,
+                    hyphen: 0.0,
+                    known_width: None,
+                    trailing_space: None,
+                    run_hint,
+                },
+            )?;
+            line_start = at;
+        }
+        if sink.needs_last_line(self.text.len()) {
+            if !self.runs.is_empty() {
+                run_hint = advance_run(self.runs, run_hint, line_start);
+            }
+            sink.end_line(
+                *self,
+                LineEnd {
+                    end: self.text.len(),
+                    ending: Ending::Text,
+                    hyphen: 0.0,
+                    known_width: None,
+                    trailing_space: None,
+                    run_hint,
+                },
+            )?;
         }
         ControlFlow::Continue(())
     }
 
     /// Puts as many words as there is room for into each line.
     fn fill<S: Sink<'a, M>>(&self, room: f32, sink: &mut S) -> ControlFlow<S::Break> {
-        // Where the line begins, up to where it is settled, and how wide it is there: with the spaces, and the hyphen if it ends there.
-        let (mut start, mut settled, mut taken, mut hyphened) = (0, 0, 0.0, 0.0);
-        for end in breaks(self.text) {
-            let shown = self.trimmed(settled..end);
-            let hyphen = if shown < end { 0.0 } else { self.hyphen_at(end) };
-            let mut word = self.width(settled..shown, start);
+        if self.runs.is_empty() { self.fill_plain(room, sink) } else { self.fill_runs(room, sink) }
+    }
+
+    /// Specialized single-style wrapping loop with no run tracking or binary searches.
+    fn fill_plain<S: Sink<'a, M>>(&self, room: f32, sink: &mut S) -> ControlFlow<S::Break> {
+        let (mut start, mut settled, mut taken, mut hyphened) = (0_usize, 0_usize, 0.0_f32, 0.0_f32);
+        let (mut settled_known, mut settled_space) = (None, None);
+        let mut cut_hint = 32_usize;
+        let mut it = Breaks::new(self.text);
+        while let Some(Break { shown: fast_shown, end, kind }) = it.next_break() {
+            let (shown, hyphen) = match kind {
+                BreakKind::SingleSpace | BreakKind::HardBreak | BreakKind::Plain => (fast_shown, 0.0),
+                BreakKind::Other => {
+                    let s = self.trimmed(settled..end);
+                    let h = if s < end { 0.0 } else { self.hyphen_at_plain(end) };
+                    (s, h)
+                }
+            };
+            let mut word = if settled < shown {
+                if shown.wrapping_sub(settled) > 256 {
+                    let probe = letter_start(self.text, settled.wrapping_add(128));
+                    let prefix_w = if probe > settled && probe < shown {
+                        self.measure.width(self.part(settled..probe), self.style)
+                    } else {
+                        0.0
+                    };
+                    if prefix_w > room {
+                        // Provably overflows `room` without measuring the full multi-hundred-byte word up front.
+                        prefix_w
+                    } else {
+                        self.measure.width(self.part(settled..shown), self.style)
+                    }
+                } else {
+                    self.measure.width(self.part(settled..shown), self.style)
+                }
+            } else {
+                0.0
+            };
             let mut wide = taken + word + hyphen;
+            let mut full_line_width: Option<f32> = None;
             if settled > start && (wide - room).abs() < CLOSE {
-                wide = self.width(start..shown, start) + hyphen;
+                let w = self.measure.width(self.part(start..shown), self.style);
+                full_line_width = Some(w);
+                wide = w + hyphen;
             }
+            let mut split_word = false;
             if shown > settled && wide > room {
                 if settled > start {
-                    sink.end_line(*self, settled, Ending::Wrap, hyphened)?;
-                    (start, taken) = (settled, 0.0);
-                    // A run that begins a line has no room before it.
-                    if !self.runs.is_empty() {
-                        word = self.width(start..shown, start);
+                    sink.end_line(
+                        *self,
+                        LineEnd {
+                            end: settled,
+                            ending: Ending::Wrap,
+                            hyphen: hyphened,
+                            known_width: settled_known,
+                            trailing_space: settled_space,
+                            run_hint: 0,
+                        },
+                    )?;
+                    (start, taken, full_line_width) = (settled, 0.0, None);
+                }
+                while word + hyphen > room {
+                    let cut = self.letters_within_plain(start..shown, room, cut_hint).or_else(|| {
+                        word = self.measure.width(self.part(start..shown), self.style);
+                        (word + hyphen > room)
+                            .then(|| self.letters_within_plain(start..shown, room - hyphen, cut_hint))
+                            .flatten()
+                    });
+                    let Some((cut_at, cut_w)) = cut else { break };
+                    split_word = true;
+                    cut_hint = cut_at.wrapping_sub(start).max(1);
+                    sink.end_line(
+                        *self,
+                        LineEnd {
+                            end: cut_at,
+                            ending: Ending::Wrap,
+                            hyphen: 0.0,
+                            known_width: cut_w,
+                            trailing_space: Some(0.0),
+                            run_hint: 0,
+                        },
+                    )?;
+                    start = cut_at;
+                }
+            }
+            match kind {
+                BreakKind::SingleSpace => {
+                    let sp = *sink.space().get_or_init(|| self.measure.width(" ", self.style));
+                    let prev_settled = settled;
+                    (settled, hyphened) = (end, 0.0);
+                    taken += word + sp;
+                    settled_known = None;
+                    settled_space = (shown > prev_settled).then_some(sp);
+                }
+                BreakKind::Plain => {
+                    let prev_settled = settled;
+                    let is_single = prev_settled == start || split_word;
+                    (settled, hyphened) = (end, 0.0);
+                    taken += word;
+                    settled_known = if is_single { Some(word) } else { full_line_width };
+                    settled_space = (shown > prev_settled).then_some(0.0);
+                }
+                BreakKind::HardBreak => {
+                    let known = if settled == start || split_word { Some(word) } else { full_line_width };
+                    sink.end_line(
+                        *self,
+                        LineEnd {
+                            end,
+                            ending: Ending::Break,
+                            hyphen: 0.0,
+                            known_width: known,
+                            trailing_space: Some(0.0),
+                            run_hint: 0,
+                        },
+                    )?;
+                    (start, settled, taken, hyphened, settled_known, settled_space) = (end, end, 0.0, 0.0, None, None);
+                }
+                BreakKind::Other => {
+                    let unbroken = self.unbroken(shown..end);
+                    let prev_settled = settled;
+                    (settled, hyphened) = (end, hyphen);
+                    if unbroken < end {
+                        let known =
+                            if (prev_settled == start || split_word) && shown == unbroken { Some(word) } else { None };
+                        sink.end_line(
+                            *self,
+                            LineEnd {
+                                end,
+                                ending: Ending::Break,
+                                hyphen: 0.0,
+                                known_width: known,
+                                trailing_space: None,
+                                run_hint: 0,
+                            },
+                        )?;
+                        (start, taken, settled_known, settled_space) = (end, 0.0, None, None);
+                    } else {
+                        let sp = self.spaces_plain(shown..unbroken, sink.space());
+                        let is_single = (prev_settled == start || split_word) && shown == unbroken;
+                        taken += word + sp;
+                        settled_known = if is_single {
+                            Some(word)
+                        } else if shown == unbroken {
+                            full_line_width
+                        } else {
+                            None
+                        };
+                        settled_space = (shown > prev_settled).then_some(sp);
                     }
                 }
-                // A word longer than a line goes on in the next. So does one that leaves no room for the hyphen it is to end in.
-                while word + hyphen > room
-                    && let Some(cut) = self.letters_within(start..shown, room).or_else(|| {
-                        word = self.width(start..shown, start);
-                        (word + hyphen > room).then(|| self.letters_within(start..shown, room - hyphen)).flatten()
-                    })
-                {
-                    sink.end_line(*self, cut, Ending::Wrap, 0.0)?;
-                    start = cut;
-                }
             }
-            let unbroken = self.unbroken(shown..end);
-            (settled, hyphened) = (end, hyphen);
-            if unbroken < end {
-                sink.end_line(*self, end, Ending::Break, 0.0)?;
-                (start, taken) = (end, 0.0);
-            } else {
-                taken += word + self.spaces(shown..unbroken, start, sink.space());
-            }
+        }
+        if sink.needs_last_line(self.text.len()) {
+            sink.end_line(
+                *self,
+                LineEnd {
+                    end: self.text.len(),
+                    ending: Ending::Text,
+                    hyphen: 0.0,
+                    known_width: settled_known,
+                    trailing_space: settled_space,
+                    run_hint: 0,
+                },
+            )?;
         }
         ControlFlow::Continue(())
     }
 
-    /// Where a word has to be broken for its first part to fit, which is after the first letter at the earliest. Nothing if all of it fits, or if
-    /// it is only one letter.
-    fn letters_within(&self, word: Range<usize>, room: f32) -> Option<usize> {
-        let fits = |end| self.width(word.start..end, word.start) <= room;
-        let cut = last_place(self.part(word.clone()), |len| fits(word.start.saturating_add(len)));
-        let cut = word.start.saturating_add(cut).max(letter_end(self.text, word.start));
-        let is_all = || letter_end(self.text, cut) >= word.end && fits(word.end);
+    /// Multi-style wrapping loop using monotonic run cursors instead of per-word binary searches.
+    fn fill_runs<S: Sink<'a, M>>(&self, room: f32, sink: &mut S) -> ControlFlow<S::Break> {
+        let (mut start, mut settled, mut taken, mut hyphened) = (0_usize, 0_usize, 0.0_f32, 0.0_f32);
+        let (mut line_run, mut cur_run) = (0_usize, 0_usize);
+        let mut settled_space: Option<f32> = None;
+        let mut cut_hint = 32_usize;
+        let mut it = Breaks::new(self.text);
+        while let Some(Break { shown: fast_shown, end, kind }) = it.next_break() {
+            cur_run = advance_run(self.runs, cur_run, settled);
+            let (shown, hyphen) = match kind {
+                BreakKind::SingleSpace | BreakKind::HardBreak | BreakKind::Plain => (fast_shown, 0.0),
+                BreakKind::Other => {
+                    let s = self.trimmed(settled..end);
+                    let h = if s < end { 0.0 } else { self.hyphen_at_from(end, cur_run) };
+                    (s, h)
+                }
+            };
+            let mut word = self.width_from(settled..shown, start, cur_run);
+            let mut wide = taken + word + hyphen;
+            if settled > start && (wide - room).abs() < CLOSE {
+                wide = self.width_from(start..shown, start, line_run) + hyphen;
+            }
+            if shown > settled && wide > room {
+                if settled > start {
+                    sink.end_line(
+                        *self,
+                        LineEnd {
+                            end: settled,
+                            ending: Ending::Wrap,
+                            hyphen: hyphened,
+                            known_width: None,
+                            trailing_space: settled_space,
+                            run_hint: line_run,
+                        },
+                    )?;
+                    (start, taken, line_run) = (settled, 0.0, cur_run);
+                    // A run that begins a line has no room before it.
+                    word = self.width_from(start..shown, start, line_run);
+                }
+                while word + hyphen > room {
+                    let cut = self.letters_within_runs(start..shown, room, cut_hint, line_run).or_else(|| {
+                        word = self.width_from(start..shown, start, line_run);
+                        (word + hyphen > room)
+                            .then(|| self.letters_within_runs(start..shown, room - hyphen, cut_hint, line_run))
+                            .flatten()
+                    });
+                    let Some(cut_at) = cut else { break };
+                    cut_hint = cut_at.wrapping_sub(start).max(1);
+                    sink.end_line(
+                        *self,
+                        LineEnd {
+                            end: cut_at,
+                            ending: Ending::Wrap,
+                            hyphen: 0.0,
+                            known_width: None,
+                            trailing_space: Some(0.0),
+                            run_hint: line_run,
+                        },
+                    )?;
+                    start = cut_at;
+                    line_run = advance_run(self.runs, line_run, start);
+                }
+            }
+            match kind {
+                BreakKind::SingleSpace => {
+                    let sp_run = advance_run(self.runs, cur_run, shown);
+                    let sp = if self.runs.get(sp_run).is_none_or(|run| run.range.start >= end) {
+                        *sink.space().get_or_init(|| self.measure.width(" ", self.style))
+                    } else {
+                        self.width_from(shown..end, start, sp_run)
+                    };
+                    let prev_settled = settled;
+                    (settled, hyphened) = (end, 0.0);
+                    taken += word + sp;
+                    settled_space = (shown > prev_settled).then_some(sp);
+                }
+                BreakKind::Plain => {
+                    let prev_settled = settled;
+                    (settled, hyphened) = (end, 0.0);
+                    taken += word;
+                    settled_space = (shown > prev_settled).then_some(0.0);
+                }
+                BreakKind::HardBreak => {
+                    sink.end_line(
+                        *self,
+                        LineEnd {
+                            end,
+                            ending: Ending::Break,
+                            hyphen: 0.0,
+                            known_width: None,
+                            trailing_space: Some(0.0),
+                            run_hint: line_run,
+                        },
+                    )?;
+                    (start, settled, taken, hyphened, settled_space) = (end, end, 0.0, 0.0, None);
+                    line_run = advance_run(self.runs, cur_run, end);
+                }
+                BreakKind::Other => {
+                    let unbroken = self.unbroken(shown..end);
+                    let prev_settled = settled;
+                    (settled, hyphened) = (end, hyphen);
+                    if unbroken < end {
+                        sink.end_line(
+                            *self,
+                            LineEnd {
+                                end,
+                                ending: Ending::Break,
+                                hyphen: 0.0,
+                                known_width: None,
+                                trailing_space: None,
+                                run_hint: line_run,
+                            },
+                        )?;
+                        (start, taken, settled_space) = (end, 0.0, None);
+                        line_run = advance_run(self.runs, cur_run, end);
+                    } else {
+                        let sp = self.spaces_from(shown..unbroken, start, sink.space(), cur_run);
+                        taken += word + sp;
+                        settled_space = (shown > prev_settled).then_some(sp);
+                    }
+                }
+            }
+        }
+        if sink.needs_last_line(self.text.len()) {
+            sink.end_line(
+                *self,
+                LineEnd {
+                    end: self.text.len(),
+                    ending: Ending::Text,
+                    hyphen: 0.0,
+                    known_width: None,
+                    trailing_space: settled_space,
+                    run_hint: line_run,
+                },
+            )?;
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Where a single-style word has to be broken for its first part to fit, returning `(cut_offset, exact_width_if_measured)`.
+    #[inline]
+    fn letters_within_plain(&self, word: Range<usize>, room: f32, hint: usize) -> Option<(usize, Option<f32>)> {
+        let slice = self.part(word.clone());
+        let (cut_len, cut_w) = last_place_within(slice, room, hint, |len| {
+            self.measure.width(slice.get(..len).unwrap_or_default(), self.style)
+        });
+        let first = letter_end(self.text, word.start);
+        let raw_cut = word.start.wrapping_add(cut_len);
+        let (cut, known) = if raw_cut >= first && cut_len > 0 { (raw_cut, Some(cut_w)) } else { (first, None) };
+        let is_all = || {
+            letter_end(self.text, cut) >= word.end && self.measure.width(self.part(word.clone()), self.style) <= room
+        };
+        (cut < word.end && !is_all()).then_some((cut, known))
+    }
+
+    /// Where a styled word has to be broken for its first part to fit.
+    #[inline]
+    fn letters_within_runs(&self, word: Range<usize>, room: f32, hint: usize, run_hint: usize) -> Option<usize> {
+        let slice = self.part(word.clone());
+        let (cut_len, _) = last_place_within(slice, room, hint, |len| {
+            self.width_from(word.start..word.start.wrapping_add(len), word.start, run_hint)
+        });
+        let cut = word.start.wrapping_add(cut_len).max(letter_end(self.text, word.start));
+        let is_all =
+            || letter_end(self.text, cut) >= word.end && self.width_from(word.clone(), word.start, run_hint) <= room;
         (cut < word.end && !is_all()).then_some(cut)
     }
 }
 
 /// Scans past bytes that cannot start any hard line break (`\n`..=`\r`, U+0085, U+2028, U+2029).
+#[inline]
 fn next_line_break_candidate(bytes: &[u8]) -> usize {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const MIN_SAFE: u64 = LO.wrapping_mul(0x0E);
+    const NL_BASE: u64 = LO.wrapping_mul(0x0A);
+    const NL_MASK: u64 = LO.wrapping_mul(0xFC);
+    const UTF_MASK: u64 = LO.wrapping_mul(0xDF);
+    const UTF_VAL: u64 = LO.wrapping_mul(0xC2);
+    #[inline]
+    fn swar_bad(w: u64) -> u64 {
+        let t = (w | HI).wrapping_sub(NL_BASE);
+        let z_nl = ((t & NL_MASK) ^ HI) | (w & HI);
+        let is_nl = z_nl.wrapping_sub(LO) & !z_nl & HI;
+        let z_utf = (w & UTF_MASK) ^ UTF_VAL;
+        let is_utf = z_utf.wrapping_sub(LO) & !z_utf & HI;
+        is_nl | is_utf
+    }
     #[inline]
     fn safe(b: u8) -> bool {
-        (b.wrapping_sub(b'\n') > 3) & (b != 0xC2) & (b != 0xE2)
+        (b.wrapping_sub(b'\n') > 3) & ((b & 0xDF) != 0xC2)
     }
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_feature = "simd128"))]
-    {
-        let mut at = 0_usize;
-        // Keep `chunks_exact` rather than `as_chunks` (https://github.com/rust-lang/rust/issues/165050).
-        #[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
-        let chunks = bytes.chunks_exact(16);
-        for chunk in chunks {
-            if !chunk.iter().fold(true, |ok, &b| ok & safe(b)) {
-                let offset = chunk.iter().position(|&b| !safe(b)).unwrap_or(0);
-                return at.saturating_add(offset);
+    let mut at = 0_usize;
+    let (chunks8, rem8) = bytes.as_chunks::<8>();
+    let (pairs, rem_one) = chunks8.as_chunks::<2>();
+    for [c0, c1] in pairs {
+        let w0 = u64::from_le_bytes(*c0);
+        let w1 = u64::from_le_bytes(*c1);
+        // Fast check: all 16 bytes in 0x0E..=0x7F cannot start any line break.
+        if ((w0 | w0.wrapping_sub(MIN_SAFE) | w1 | w1.wrapping_sub(MIN_SAFE)) & HI) != 0 {
+            let b0 = swar_bad(w0);
+            if b0 != 0 {
+                return at.wrapping_add((b0.trailing_zeros() >> 3) as usize);
             }
-            at = at.saturating_add(16);
+            let b1 = swar_bad(w1);
+            if b1 != 0 {
+                return at.wrapping_add(8).wrapping_add((b1.trailing_zeros() >> 3) as usize);
+            }
         }
-        let tail = bytes.get(at..).unwrap_or_default();
-        at.saturating_add(tail.iter().position(|&b| !safe(b)).unwrap_or(tail.len()))
+        at = at.wrapping_add(16);
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_feature = "simd128")))]
-    {
-        bytes.iter().position(|&b| !safe(b)).unwrap_or(bytes.len())
+    if let Some(c0) = rem_one.first() {
+        let w0 = u64::from_le_bytes(*c0);
+        if ((w0 | w0.wrapping_sub(MIN_SAFE)) & HI) != 0 {
+            let b0 = swar_bad(w0);
+            if b0 != 0 {
+                return at.wrapping_add((b0.trailing_zeros() >> 3) as usize);
+            }
+        }
+        at = at.wrapping_add(8);
     }
+    at.wrapping_add(rem8.iter().position(|&b| !safe(b)).unwrap_or(rem8.len()))
 }
 
 /// Where a line of text is cut to fit in `room` with `…` after it, as a byte offset.
@@ -955,7 +1451,7 @@ fn next_line_break_candidate(bytes: &[u8]) -> usize {
 pub fn ellipsis_end<M: Measure + ?Sized>(text: &str, style: &M::Style, room: f32, measure: &M) -> usize {
     let dot = measure.width("…", style);
     // Without the last letter: the text is too long as it is.
-    last_place(text, |end| measure.width(text.get(..end).unwrap_or_default(), style) + dot <= room)
+    last_place_within(text, room, 32, |end| measure.width(text.get(..end).unwrap_or_default(), style) + dot).0
 }
 
 /// As much of a line of text as there is room for, ending in `…`. If not even one letter fits, that is all there is.
@@ -971,22 +1467,26 @@ pub fn ellipsis<M: Measure + ?Sized>(text: &str, style: &M::Style, room: f32, me
 pub fn ellipsis_into<M: Measure + ?Sized>(text: &str, style: &M::Style, room: f32, measure: &M, cut: &mut String) {
     cut.clear();
     cut.reserve(text.len().saturating_add('…'.len_utf8()));
-    let mut put = |end: usize| {
+    let mut last_built = usize::MAX;
+    let (end, _) = last_place_within(text, room, 32, |end| {
         cut.clear();
         cut.push_str(text.get(..end).unwrap_or_default());
         cut.push('…');
+        last_built = end;
         measure.width(cut, style)
-    };
-    // Without the last letter: the text is too long as it is.
-    let end = last_place(text, |end| put(end) <= room);
-    put(end);
+    });
+    if last_built != end {
+        cut.clear();
+        cut.push_str(text.get(..end).unwrap_or_default());
+        cut.push('…');
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Extent;
     use crate::testing::{Dice, Look, Typewriter};
+    use crate::{Extent, breaks};
     use unicode_segmentation::UnicodeSegmentation;
 
     const PLAIN: Look = Look { wide: 1.0, high: 10.0 };
