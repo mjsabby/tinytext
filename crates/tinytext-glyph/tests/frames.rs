@@ -1,12 +1,10 @@
 //! Draws whole frames into pictures in memory, and looks at what is in them.
 #![allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
-use core::ops::ControlFlow;
 use tinytext_glyph::{
-    Atlas, AtlasKind, AtlasSlot, BORDER, Drawn, Font, FontFace, Fonts, GlyphBackend, GlyphQuad, IS_COLOR, Painter,
+    Atlas, AtlasKind, AtlasSlot, BORDER, Drawn, Font, FontFace, GlyphBackend, GlyphQuad, IS_COLOR, Painter,
     RasterMetrics, Style,
 };
-use tinytext_layout::{Align, Measure, Run, Text};
 
 const INTER: Style = Style { font: Font::InterRegular { tnum: false }, size: 16.0, leading: 24.0, color: 0xff00_00ff };
 const COLUMNS: Style = Style { font: Font::InterRegular { tnum: true }, ..INTER };
@@ -154,25 +152,30 @@ fn letters_are_where_they_were_measured() {
             _ => 0.0,
         } * 16.0
             / 2048.0;
-        assert_eq!(quad.pos, [(10.0 + Fonts.width(before, &INTER) + kerned).round() + 1.0, 8.0], "after {before:?}");
+        assert_eq!(quad.pos, [(10.0 + INTER.width(before) + kerned).round() + 1.0, 8.0], "after {before:?}");
         assert_eq!((quad.size, quad.uv_size, quad.color, quad.flags), ([8.0, 12.0], [8, 12], INTER.color, 0));
     }
     // Numbers below each other end at the same place.
     let ends = ["1,111.11", "8,888.88"].map(|number| {
-        let x = 100.0 - Fonts.width(number, &COLUMNS);
+        let x = 100.0 - COLUMNS.width(number);
         frame(&mut atlas, &mut mock, |painter| painter.text(number, &COLUMNS, x, 20.0)).1.last().unwrap().pos[0]
     });
     assert_eq!(ends[0], ends[1]);
 }
 
+#[cfg(feature = "layout")]
 #[test]
 fn a_layout_is_drawn_piece_by_piece() {
+    use core::ops::ControlFlow;
+    use tinytext_glyph::Fonts;
+    use tinytext_layout::{Align, Run, Text};
+
     let (mut atlas, mut mock) = (Atlas::<256>::new(512), Mock::new(512));
     let green = Style { color: 0xff00_ff00, ..COLUMNS };
     let runs = [Run { before: 4.0, ..Run::new(5..11, green) }];
     let text = Text { runs: &runs, ..Text::new("AAPL +1.46% rises 🚀 well\u{ad}known", &INTER, &Fonts) };
     // The second line has room for `well-`, and not for more.
-    let room = Some(Fonts.width("rises 🚀 well-", &INTER) + 14.0);
+    let room = Some(INTER.width("rises 🚀 well-") + 14.0);
     let layout = text.lay_out(room, Align::Start);
     assert!(layout.lines.len() > 1 && layout.pieces.iter().any(|piece| piece.is_hyphen));
     let (_, kept) = frame(&mut atlas, &mut mock, |painter| painter.pieces(&text, &layout.pieces, 7.0, 9.0));
@@ -197,7 +200,7 @@ fn emoji_fit_into_their_room() {
         let (_, quads) = frame(&mut atlas, &mut mock, |painter| painter.text("🚀", &style, 0.0, 400.0));
         let [w, h] = quads[0].size;
         assert!((w - size).abs() < 0.01 && w == h, "{size}: {w} x {h}");
-        assert_eq!(quads[0].pos, [(Fonts.width("🚀", &style) - w) / 2.0, 400.0 - size].map(|at| (at + 0.001).round()));
+        assert_eq!(quads[0].pos, [(style.width("🚀") - w) / 2.0, 400.0 - size].map(|at| (at + 0.001).round()));
         assert_eq!(quads[0].flags, IS_COLOR);
     }
     assert_eq!(mock.asked.iter().map(|asked| asked.2).collect::<Vec<_>>(), [32, 64, 256]);

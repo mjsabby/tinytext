@@ -1,20 +1,20 @@
 //! Measures text in Inter and JetBrains Mono, and turns it into quads for the GPU. For English, code and emoji.
 //!
-//! [`tinytext_layout`] wants to know how wide text is, and says where it goes. This knows that for a few fonts from tables made ahead of time, and
-//! has each letter drawn once by whatever the platform draws text with:
+//! It knows how wide text is from tables made ahead of time, and has each letter drawn once by whatever the platform draws text with:
 //!
-//! - [`Fonts`] measures text in a [`Style`]. It is a [`Measure`](tinytext_layout::Measure), with kerning and figures for columns.
+//! - [`Style::width`] measures a line of text, with kerning and figures for columns.
 //! - [`clusters`] takes text apart into letters and emoji, each with the font that has it. Measuring and drawing both go by this.
 //! - [`Atlas`] keeps what was drawn in two pictures, one for text and one for emoji. A [`GlyphBackend`] draws it there: a browser's
 //!   `OffscreenCanvas`, CoreText, DirectWrite, or whatever you have.
 //! - [`Atlas::frame`] gives a [`GlyphQuad`] for each letter, for a single instanced draw call.
 //!
-//! It knows nothing of font files, GPUs, browsers or operating systems. It needs no standard library and no allocator.
+//! It knows nothing of font files, GPUs, browsers or operating systems. It needs no other crate, no standard library and no allocator.
+//!
+//! Lines are not broken here. With the feature `layout`, `Fonts` measures text for `tinytext-layout`, which does that, and `Painter::pieces` draws
+//! what it has laid out.
 //!
 //! ```
-//! use core::ops::ControlFlow;
-//! use tinytext_glyph::{Atlas, AtlasKind, AtlasSlot, Font, FontFace, Fonts, GlyphBackend, GlyphQuad, RasterMetrics, Style};
-//! use tinytext_layout::{Align, Run, Text};
+//! use tinytext_glyph::{Atlas, AtlasKind, AtlasSlot, Font, FontFace, GlyphBackend, GlyphQuad, RasterMetrics, Style};
 //!
 //! /// Draws nothing, but says that every letter is a box.
 //! struct Boxes;
@@ -36,15 +36,12 @@
 //!
 //! let name = Style { font: Font::InterSemiBold { tnum: false }, size: 14.0, leading: 20.0, color: 0xffff_ffff };
 //! let change = Style { font: Font::InterRegular { tnum: true }, color: 0xff50_c878, ..name };
-//! let runs = [Run::new(4..11, change)];
-//! let text = Text { runs: &runs, ..Text::new("AAPL +1.46% 🚀", &name, &Fonts) };
 //!
+//! // Two cells, and the second one ends at 200.
 //! let (mut atlas, mut quads) = (Atlas::<256>::new(512), [GlyphQuad::default(); 64]);
 //! let drawn = atlas.frame(&mut Boxes, 2.0, &mut quads, |painter| {
-//!     let _ = text.lay_out_with(Some(300.0), Align::Start, |_, pieces| {
-//!         painter.pieces(&text, pieces, 10.0, 10.0);
-//!         ControlFlow::<()>::Continue(())
-//!     });
+//!     painter.text("AAPL 🚀", &name, 10.0, 20.0);
+//!     painter.text("+1.46%", &change, 200.0 - change.width("+1.46%"), 20.0);
 //! });
 //! assert_eq!((drawn.quads, drawn.left_out), (11, 0));
 //! ```
@@ -58,15 +55,19 @@
 mod atlas;
 #[rustfmt::skip]
 mod generated_tables;
+#[cfg(feature = "layout")]
+mod layout;
 mod quad;
 mod router;
 mod tables;
 
 /// What the README says compiles.
-#[cfg(doctest)]
+#[cfg(all(doctest, feature = "layout"))]
 #[doc = include_str!("../README.md")]
 struct Readme;
 
 pub use atlas::{Atlas, AtlasKind, AtlasSlot, BORDER, GlyphBackend, RasterMetrics};
+#[cfg(feature = "layout")]
+pub use layout::Fonts;
 pub use quad::{Drawn, GlyphQuad, IS_COLOR, Painter};
-pub use router::{Cluster, Clusters, Font, FontFace, Fonts, Style, UNITS_PER_EM, clusters};
+pub use router::{Cluster, Clusters, Font, FontFace, Style, UNITS_PER_EM, clusters};

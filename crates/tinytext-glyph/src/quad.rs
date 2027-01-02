@@ -2,8 +2,6 @@
 
 use crate::atlas::{Atlas, AtlasKind, BORDER, Found, GlyphBackend, LARGEST_TEXT, RasterMetrics, size_in_atlas};
 use crate::router::{Cluster, FontFace, Style, UNITS_PER_EM, clusters};
-use core::borrow::Borrow;
-use tinytext_layout::{Measure, Piece, Text};
 
 /// Set in [`GlyphQuad::flags`] if the letter is in the picture with colours.
 pub const IS_COLOR: u32 = 1;
@@ -88,21 +86,6 @@ pub struct Painter<'f, const GLYPHS: usize> {
 }
 
 impl<const GLYPHS: usize> Painter<'_, GLYPHS> {
-    /// Draws pieces of a text that has been laid out, with the corner of the layout at `x` and `y`.
-    pub fn pieces<M: Measure<Style = Style> + ?Sized>(
-        &mut self,
-        text: &Text<'_, M>,
-        pieces: impl IntoIterator<Item = impl Borrow<Piece>>,
-        x: f32,
-        y: f32,
-    ) {
-        for piece in pieces {
-            let piece: &Piece = piece.borrow();
-            let style = piece.run.and_then(|run| text.runs.get(run)).map_or(text.style, |run| &run.style);
-            self.text(piece.text(text.text), style, x + piece.x, y + piece.baseline);
-        }
-    }
-
     /// Draws text in one style, from `x` on and standing on `baseline`.
     pub fn text(&mut self, text: &str, style: &Style, x: f32, baseline: f32) {
         let (size, mut units) = (style.size * self.scale, 0_i32);

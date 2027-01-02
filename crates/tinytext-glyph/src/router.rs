@@ -6,7 +6,6 @@ use crate::generated_tables::{INTER_REGULAR, INTER_SEMI_BOLD, MONO};
 use crate::tables::{EmojiNode, Inter, is_blank, is_pictographic, place_of, with_accent};
 use core::iter::FusedIterator;
 use core::ops::Range;
-use tinytext_layout::{Extent, Measure};
 
 /// All distances in fonts are in so many parts of the font's size.
 pub const UNITS_PER_EM: f32 = 2048.0;
@@ -74,28 +73,30 @@ pub struct Style {
     pub font: Font,
     /// How large it is.
     pub size: f32,
-    /// How high its lines are.
+    /// How high its lines are. Nothing but a layout asks for this.
     pub leading: f32,
     /// Its colour, as red, green, blue and alpha from the lowest byte to the highest. Emoji only take the alpha.
     pub color: u32,
 }
 
-/// Measures text from the tables in this crate.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Fonts;
-
-impl Measure for Fonts {
-    type Style = Style;
-
-    fn width(&self, text: &str, style: &Style) -> f32 {
-        let units = clusters(text, style.font).fold(0_i32, |sum, cluster| sum.saturating_add(cluster.advance));
-        units as f32 * style.size / UNITS_PER_EM
+impl Style {
+    /// How wide a line of text is, with all spaces in it.
+    pub fn width(&self, text: &str) -> f32 {
+        self.units(clusters(text, self.font).fold(0_i32, |sum, cluster| sum.saturating_add(cluster.advance)))
     }
 
-    fn extent(&self, style: &Style) -> Extent {
-        let (above, below) = style.font.inter().map_or((MONO.above, MONO.below), |(font, ..)| (font.above, font.below));
-        let [ascent, descent] = [above, below].map(|units| f32::from(units) * style.size / UNITS_PER_EM);
-        Extent::of_font(ascent, descent, style.leading)
+    /// How far the font reaches above the baseline.
+    pub fn ascent(&self) -> f32 {
+        self.units(self.font.inter().map_or(MONO.above, |(inter, ..)| inter.above).into())
+    }
+
+    /// How far the font reaches below the baseline.
+    pub fn descent(&self) -> f32 {
+        self.units(self.font.inter().map_or(MONO.below, |(inter, ..)| inter.below).into())
+    }
+
+    fn units(&self, units: i32) -> f32 {
+        units as f32 * self.size / UNITS_PER_EM
     }
 }
 

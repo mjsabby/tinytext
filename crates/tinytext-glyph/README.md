@@ -2,33 +2,45 @@
 
 Measures text in Inter and JetBrains Mono, and turns it into quads for the GPU. For English, code and emoji.
 
-[`tinytext-layout`](../tinytext-layout) breaks text into lines for whatever can say how wide it is. This can, from tables that were made ahead of time,
-and it has each letter drawn once by whatever the platform draws text with. It knows nothing of font files, GPUs, browsers or operating systems,
-and needs no standard library and no allocator.
+It knows how wide text is from tables that were made ahead of time, and has each letter drawn once by whatever the platform draws text with. It knows
+nothing of font files, GPUs, browsers or operating systems, and needs no other crate, no standard library and no allocator.
 
 ## Use
 
 ```rust
-use tinytext_glyph::{Font, Fonts, Style};
-use tinytext_layout::{Align, Measure, Text};
-
-let style = Style { font: Font::InterRegular { tnum: false }, size: 15.0, leading: 24.0, color: 0xffff_ffff };
-let text = Text::new("To the moon 🚀", &style, &Fonts);
-let layout = text.lay_out(Some(300.0), Align::Start);
+use tinytext_glyph::{Font, Style};
 
 // Figures for columns are all of one width.
-let price = Style { font: Font::InterRegular { tnum: true }, ..style };
-assert_eq!(Fonts.width("1,111.11", &price), Fonts.width("8,888.88", &price));
+let price = Style { font: Font::InterRegular { tnum: true }, size: 14.0, leading: 20.0, color: 0xffff_ffff };
+assert_eq!(price.width("1,111.11"), price.width("8,888.88"));
 ```
 
 Then say how a letter is drawn by implementing `GlyphBackend`, and have a frame put into quads:
 
 ```rust,ignore
 let mut atlas = Atlas::<2048>::new(1024); // Two pictures of 1024 by 1024 pixels, for up to 2048 letters.
-let drawn = atlas.frame(&mut backend, scale, &mut quads, |painter| painter.pieces(&text, &layout.pieces, x, y));
+let drawn = atlas.frame(&mut backend, scale, &mut quads, |painter| {
+    painter.text("1,111.11", &price, right - price.width("1,111.11"), baseline);
+});
 ```
 
 [`examples/webgpu_bridge.md`](examples/webgpu_bridge.md) has all that it takes in a browser: the backend, the shader and the draw call.
+
+### More than a line
+
+Lines are not broken here. [`tinytext-layout`](../tinytext-layout) does that for whatever can say how wide text is, and neither needs the other. The
+feature `layout` has them work together:
+
+```rust
+use tinytext_glyph::{Font, Fonts, Style};
+use tinytext_layout::{Align, Text};
+
+let style = Style { font: Font::InterRegular { tnum: false }, size: 15.0, leading: 24.0, color: 0xffff_ffff };
+let text = Text::new("To the moon 🚀", &style, &Fonts);
+let layout = text.lay_out(Some(300.0), Align::Start);
+```
+
+In a frame, `painter.pieces(&text, &layout.pieces, x, y)` draws that.
 
 ## What to know
 
